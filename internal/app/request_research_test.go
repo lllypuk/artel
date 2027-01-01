@@ -23,6 +23,7 @@ func TestACPWorkersPlanApprovalMissingResearchProfileFailsClosed(t *testing.T) {
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
 		ProjectID:           p.ID,
 		Goal:                "Plan approval without research profile must fail closed",
+		ProtocolVersion:     domain.RequestProtocolReviewFlow,
 		RequirePlanApproval: true,
 	})
 	if err != nil {
@@ -175,6 +176,7 @@ func TestACPWorkersPlanApprovalEndToEndWithNativeResearch(t *testing.T) {
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
 		ProjectID:           p.ID,
 		Goal:                "Build feature behind approved plan",
+		ProtocolVersion:     domain.RequestProtocolReviewFlow,
 		RequirePlanApproval: true,
 	})
 	if err != nil {
@@ -289,7 +291,7 @@ func TestACPWorkersPlanApprovalMissingPolicyFileBlocksBeforeLaunch(t *testing.T)
 	}
 
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: p.ID, Goal: "Missing policy file must fail preflight", RequirePlanApproval: true,
+		ProjectID: p.ID, Goal: "Missing policy file must fail preflight", ProtocolVersion: domain.RequestProtocolReviewFlow, RequirePlanApproval: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -333,7 +335,7 @@ func TestACPWorkersPlanApprovalMCPTransportReceivesApprovedProposal(t *testing.T
 	w.Config.Projects[p.ID] = acp.Project{Coordinator: coord, Developer: dev}
 
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: p.ID, Goal: "MCP coordinator receives approved proposal", RequirePlanApproval: true,
+		ProjectID: p.ID, Goal: "MCP coordinator receives approved proposal", ProtocolVersion: domain.RequestProtocolReviewFlow, RequirePlanApproval: true,
 	})
 	if err != nil {
 		t.Fatal(err)

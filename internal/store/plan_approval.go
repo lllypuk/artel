@@ -1280,6 +1280,25 @@ func ensureNoActiveExecutionForPlanChangeTx(ctx context.Context, tx *sql.Tx, req
 	if active {
 		return domain.Conflict("request has active ACP, review, acceptance check, or research execution")
 	}
+	for _, check := range []struct{ table, query string }{
+		{"card_reviews", `SELECT EXISTS(SELECT 1 FROM card_reviews WHERE request_id=? AND state IN ('pending','running'))`},
+		{"card_acceptance_runs", `SELECT EXISTS(SELECT 1 FROM card_acceptance_runs WHERE request_id=? AND state IN ('queued','running') AND superseded_by='')`},
+	} {
+		exists, err := hasTable(ctx, tx, check.table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		var cardActive bool
+		if err := tx.QueryRowContext(ctx, check.query, requestID).Scan(&cardActive); err != nil {
+			return err
+		}
+		if cardActive {
+			return domain.Conflict("request has active ACP, review, acceptance check, or research execution")
+		}
+	}
 	return nil
 }
 

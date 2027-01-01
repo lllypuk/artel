@@ -157,7 +157,12 @@ func (w *ACPWorkers) runAcceptanceCheck(
 	if err := w.checkAdmission(); err != nil {
 		return err
 	}
-	_, err := w.Database.FinishAcceptanceCheck(ctx, claimed, finish)
+	var err error
+	if claimed.CardID != "" {
+		_, err = w.Database.FinishCardAcceptanceCheck(ctx, claimed, finish)
+	} else {
+		_, err = w.Database.FinishAcceptanceCheck(ctx, claimed, finish)
+	}
 	if errors.Is(err, store.ErrAcceptanceCheckClaimMismatch) {
 		return nil
 	}
@@ -195,12 +200,17 @@ func (w *ACPWorkers) executeClaimedAcceptanceCheck(
 			Summary: fmt.Sprintf("acceptance check profile %q configuration changed after queuing", claimed.Run.Profile),
 		}, nil
 	}
-	gitBin, err := resolveTrustedGitBinary()
-	if err != nil {
-		return store.AcceptanceCheckFinish{
-			State:   domain.AcceptanceCheckUnavailable,
-			Summary: "trusted git executable unavailable",
-		}, nil
+	isArtifact := claimed.ArtifactDigest != ""
+	var gitBin string
+	if !isArtifact || claimed.Workspace.RepoCommonDir != "" {
+		var err error
+		gitBin, err = resolveTrustedGitBinary()
+		if err != nil {
+			return store.AcceptanceCheckFinish{
+				State:   domain.AcceptanceCheckUnavailable,
+				Summary: "trusted git executable unavailable",
+			}, nil
+		}
 	}
 	if reason, bindErr := w.verifyAcceptanceCheckBinding(ctx, snap, claimed, rawCfg); bindErr != nil {
 		return store.AcceptanceCheckFinish{}, bindErr
@@ -210,12 +220,18 @@ func (w *ACPWorkers) executeClaimedAcceptanceCheck(
 			Summary: reason,
 		}, nil
 	}
-	protected, err := collectProtectedRepoRoots(ctx, gitBin, claimed.ProjectRoot, claimed.Workspace.WorktreePath, claimed.Workspace.RepoCommonDir)
-	if err != nil {
-		return store.AcceptanceCheckFinish{
-			State:   domain.AcceptanceCheckUnavailable,
-			Summary: "project repository roots could not be verified",
-		}, nil
+	var protected []string
+	if claimed.Workspace.RepoCommonDir != "" {
+		var err error
+		protected, err = collectProtectedRepoRoots(ctx, gitBin, claimed.ProjectRoot, claimed.Workspace.WorktreePath, claimed.Workspace.RepoCommonDir)
+		if err != nil {
+			return store.AcceptanceCheckFinish{
+				State:   domain.AcceptanceCheckUnavailable,
+				Summary: "project repository roots could not be verified",
+			}, nil
+		}
+	} else if claimed.ProjectRoot != "" {
+		protected = []string{filepath.Clean(claimed.ProjectRoot)}
 	}
 	if w.Paths.DataDir != "" {
 		protected = append(protected, filepath.Clean(w.Paths.DataDir))
@@ -224,18 +240,22 @@ func (w *ACPWorkers) executeClaimedAcceptanceCheck(
 		protected = append(protected, filepath.Clean(w.Paths.TokenFile))
 	}
 	return runIsolatedAcceptanceCheck(ctx, isolatedAcceptanceCheckInput{
-		GitBin:        gitBin,
-		RepoDir:       claimed.Workspace.WorktreePath,
-		RepoCommonDir: claimed.Workspace.RepoCommonDir,
-		Revision:      claimed.Run.Revision,
-		CheckID:       claimed.Run.CheckID,
-		CheckKind:     claimed.Run.Kind,
-		Profile:       claimed.Run.Profile,
-		Command:       spec.Command,
-		Isolation:     spec.Isolation,
-		Timeout:       timeout,
-		Protected:     protected,
-		CleanupLock:   lock,
+		GitBin:            gitBin,
+		RepoDir:           claimed.Workspace.WorktreePath,
+		RepoCommonDir:     claimed.Workspace.RepoCommonDir,
+		Revision:          claimed.Run.Revision,
+		ArtifactID:        claimed.ArtifactID,
+		ArtifactDigest:    claimed.ArtifactDigest,
+		ArtifactMediaType: claimed.ArtifactMediaType,
+		ArtifactContent:   claimed.ArtifactContent,
+		CheckID:           claimed.Run.CheckID,
+		CheckKind:         claimed.Run.Kind,
+		Profile:           claimed.Run.Profile,
+		Command:           spec.Command,
+		Isolation:         spec.Isolation,
+		Timeout:           timeout,
+		Protected:         protected,
+		CleanupLock:       lock,
 	})
 }
 
@@ -266,8 +286,13 @@ func (w *ACPWorkers) verifyAcceptanceCheckBinding(
 		return "", nil
 	}
 	if binding.CanonicalRoot != claimed.ProjectRoot ||
-		binding.RepoCommonDir != claimed.Workspace.RepoCommonDir ||
 		acp.VerifyDeliveryChecksProfileBinding(rawCfg, binding) != nil {
+		return "bound check profile or repository identity changed before dispatch", nil
+	}
+	if binding.RepoCommonDir == "" {
+		return "", nil
+	}
+	if claimed.Workspace.RepoCommonDir != "" && binding.RepoCommonDir != claimed.Workspace.RepoCommonDir {
 		return "bound check profile or repository identity changed before dispatch", nil
 	}
 	_, matched, repoErr := verifyLiveBoundRepo(ctx, claimed.ProjectRoot, binding)
@@ -287,18 +312,22 @@ func (w *ACPWorkers) verifyAcceptanceCheckBinding(
 // a pinned Git revision via an external trusted verifier (default) or an
 // opt-in empty-root bubblewrap sandbox ("bwrap").
 type isolatedAcceptanceCheckInput struct {
-	GitBin        string
-	RepoDir       string
-	RepoCommonDir string
-	Revision      string
-	CheckID       string
-	CheckKind     domain.AcceptanceCheckKind
-	Profile       string
-	Command       []string
-	Isolation     string
-	Timeout       time.Duration
-	Protected     []string
-	CleanupLock   *os.File
+	GitBin            string
+	RepoDir           string
+	RepoCommonDir     string
+	Revision          string
+	ArtifactID        string
+	ArtifactDigest    string
+	ArtifactMediaType string
+	ArtifactContent   string
+	CheckID           string
+	CheckKind         domain.AcceptanceCheckKind
+	Profile           string
+	Command           []string
+	Isolation         string
+	Timeout           time.Duration
+	Protected         []string
+	CleanupLock       *os.File
 }
 
 type acceptanceWrapperBins struct {
@@ -363,7 +392,7 @@ func runIsolatedAcceptanceCheck(ctx context.Context, in isolatedAcceptanceCheckI
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: binErrMsg}, nil
 	}
 	var err error
-	if in.GitBin == "" {
+	if in.ArtifactDigest == "" && in.GitBin == "" {
 		in.GitBin, err = resolveTrustedGitBinary()
 		if err != nil {
 			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "trusted git executable unavailable"}, nil
@@ -379,7 +408,11 @@ func runIsolatedAcceptanceCheck(ctx context.Context, in isolatedAcceptanceCheckI
 	}
 	defer func() { _ = os.RemoveAll(dirs.root) }()
 
-	if err := exportExactRevisionTreeSnapshot(ctx, in.GitBin, in.RepoDir, in.Revision, dirs.work); err != nil {
+	if in.ArtifactDigest != "" {
+		if err := materializeArtifactCheckInput(dirs.work, in); err != nil {
+			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckError, Summary: fmt.Sprintf("failed to materialize pinned artifact snapshot (%s)", in.CheckID)}, nil
+		}
+	} else if err := exportExactRevisionTreeSnapshot(ctx, in.GitBin, in.RepoDir, in.Revision, dirs.work); err != nil {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckError, Summary: fmt.Sprintf("failed to export pinned revision snapshot (%s)", in.CheckID)}, nil
 	}
 
@@ -1272,6 +1305,31 @@ func launchWrappedVerifierCommand(prlimitBin, helperPath, statusPath, execInside
 	return cmd
 }
 
+func materializeArtifactCheckInput(workDir string, in isolatedAcceptanceCheckInput) error {
+	sum := sha256.Sum256([]byte(in.ArtifactContent))
+	if hex.EncodeToString(sum[:]) != in.ArtifactDigest {
+		return errors.New("artifact content digest mismatch")
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "artifact"), []byte(in.ArtifactContent), 0o600); err != nil {
+		return err
+	}
+	meta, err := json.Marshal(struct {
+		ArtifactID string `json:"artifact_id"`
+		Digest     string `json:"digest"`
+		MediaType  string `json:"media_type"`
+		SizeBytes  int    `json:"size_bytes"`
+	}{
+		ArtifactID: in.ArtifactID,
+		Digest:     in.ArtifactDigest,
+		MediaType:  in.ArtifactMediaType,
+		SizeBytes:  len(in.ArtifactContent),
+	})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(workDir, "artifact.meta.json"), meta, 0o600)
+}
+
 func prepareAcceptanceCheckCommand(
 	bins acceptanceWrapperBins,
 	stableExec string,
@@ -1301,6 +1359,13 @@ func prepareAcceptanceCheckCommand(
 		"ARTEL_CHECK_KIND=" + string(in.CheckKind),
 		"ARTEL_CHECK_PROFILE=" + in.Profile,
 		"ARTEL_CHECK_REPORT_FILE=" + reportHostPath,
+	}
+	if in.ArtifactDigest != "" {
+		env = append(env,
+			"ARTEL_CHECK_ARTIFACT_FILE="+filepath.Join(dirs.work, "artifact"),
+			"ARTEL_CHECK_ARTIFACT_DIGEST="+in.ArtifactDigest,
+			"ARTEL_CHECK_ARTIFACT_MEDIA_TYPE="+in.ArtifactMediaType,
+		)
 	}
 	return cmd, dirs.work, env, nil
 }
@@ -1379,6 +1444,13 @@ func buildEmptyRootBwrapCommand(
 		"--setenv", "ARTEL_CHECK_PROFILE", in.Profile,
 		"--setenv", "ARTEL_CHECK_REPORT_FILE", "/.artel-report/report.json",
 	)
+	if in.ArtifactDigest != "" {
+		args = append(args,
+			"--setenv", "ARTEL_CHECK_ARTIFACT_FILE", "/work/artifact",
+			"--setenv", "ARTEL_CHECK_ARTIFACT_DIGEST", in.ArtifactDigest,
+			"--setenv", "ARTEL_CHECK_ARTIFACT_MEDIA_TYPE", in.ArtifactMediaType,
+		)
+	}
 
 	execInside := stableExec
 	if !within("/usr", stableExec) {

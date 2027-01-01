@@ -56,6 +56,45 @@ func isDeterministicCandidateWorktreeFailure(err error) bool {
 	return false
 }
 
+func (w *RequestWorkspaces) verifyCardCandidateDepsBeforePrepare(
+	ctx context.Context,
+	mgr worktree.Manager,
+	ws store.RequestWorkspace,
+	intent domain.CandidateCommitIntent,
+	obs store.ACPTurnFinish,
+) (domain.CandidateCommitIntent, bool, error) {
+	if !ws.IsCardWorkspace() {
+		return intent, false, nil
+	}
+	_, _, depRevs, dErr := w.store.CardWorkspaceBaseCandidates(ctx, intent.RequestID, intent.CardID)
+	if dErr != nil {
+		if isDeterministicDomainConflict(dErr) {
+			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, dErr.Error(), obs)
+			return aborted, true, aErr
+		}
+		return intent, true, dErr
+	}
+	if len(depRevs) == 0 {
+		return intent, false, nil
+	}
+	ver, vErr := mgr.Verify(ctx, ws)
+	if vErr != nil {
+		if isDeterministicCandidateWorktreeFailure(vErr) {
+			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(vErr), obs)
+			return aborted, true, aErr
+		}
+		return intent, true, vErr
+	}
+	if ancErr := mgr.ValidateCardDependenciesAncestry(ctx, ws, ver.HeadRevision, depRevs); ancErr != nil {
+		if isDeterministicCandidateWorktreeFailure(ancErr) {
+			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(ancErr), obs)
+			return aborted, true, aErr
+		}
+		return intent, true, ancErr
+	}
+	return intent, false, nil
+}
+
 func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 	ctx context.Context,
 	mgr worktree.Manager,
@@ -66,6 +105,9 @@ func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 ) (domain.CandidateCommitIntent, bool, error) {
 	switch intent.Status {
 	case domain.CandidateCommitSubmitted:
+		if checked, stop, cErr := w.verifyCardCandidateDepsBeforePrepare(ctx, mgr, ws, intent, obs); stop || cErr != nil {
+			return checked, stop, cErr
+		}
 		prepared, pErr := mgr.PrepareCandidateCommit(ctx, ws, intent.ExpectedTip, intent.Summary)
 		if pErr != nil {
 			if !isDeterministicCandidateWorktreeFailure(pErr) {
@@ -159,7 +201,16 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 	obs store.ACPTurnFinish,
 	hooks *CandidateCommitHooks,
 ) (domain.CandidateCommitIntent, error) {
-	ws, hasWS, err := w.store.RequestWorkspace(ctx, intent.RequestID)
+	ws, hasWS, err := w.store.CardWorkspace(ctx, intent.CardID)
+	if err != nil {
+		if intent.Status == domain.CandidateCommitPrepared {
+			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, err)
+		}
+		return domain.CandidateCommitIntent{}, err
+	}
+	if !hasWS {
+		ws, hasWS, err = w.store.RequestWorkspace(ctx, intent.RequestID)
+	}
 	if err != nil {
 		if intent.Status == domain.CandidateCommitPrepared {
 			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, err)

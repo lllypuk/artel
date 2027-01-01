@@ -302,7 +302,7 @@ func setupMixedProtocolPromptStore(t *testing.T) (*store.Store, string, string, 
 	createReq := func(goal, protocol string) string {
 		t.Helper()
 		res, err := s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
-			ProjectID: proj.ID, Goal: goal,
+			ProjectID: proj.ID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -546,7 +546,7 @@ func TestACPWorkersTurnProductionPromptsIncludeTechOpsAndSafeCapabilities(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			fx := setupSandboxReadinessFixture(t)
 			reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-				ProjectID: fx.projectID, Goal: "Capture production coordinator prompt",
+				ProjectID: fx.projectID, Goal: "Capture production coordinator prompt", ProtocolVersion: domain.RequestProtocolReviewFlow,
 			})
 			if err != nil {
 				t.Fatal(err)

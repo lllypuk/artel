@@ -682,6 +682,18 @@ func (w *RequestWorkspaces) Prepare(ctx context.Context, requestID, projectRoot 
 	return w.currentManager().Prepare(ctx, requestID, projectRoot)
 }
 
+// PrepareCard ensures a task_result_v1 card's isolated linked Git worktree and
+// branch (artel/task/<card-id>) are pinned, created, and verified under the
+// per-project lock.
+func (w *RequestWorkspaces) PrepareCard(ctx context.Context, requestID, cardID, projectRoot string) (worktree.VerifiedWorkspace, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.VerifiedWorkspace{}, err
+	}
+	defer unlock()
+	return w.currentManager().PrepareCard(ctx, requestID, cardID, projectRoot)
+}
+
 // VerifyReviewTarget serializes verification of a request worktree and its
 // target review revision and contributing card revisions under the project lock.
 func (w *RequestWorkspaces) VerifyReviewTarget(ctx context.Context, ws store.RequestWorkspace, headRevision string, cards []domain.VerifiedCard) (worktree.VerifiedWorkspace, error) {
@@ -770,6 +782,14 @@ func (w *RequestWorkspaces) ReadRequest(ctx context.Context, target store.Reques
 				q.ReviewPolicy = w.reviewPolicyForProject(projectID)
 			}
 		}
+	case "card", "cards", "card-review-budget", "card-checks":
+		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil && projectID != "" {
+			if target.Action == "card-checks" {
+				q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(projectID)
+			} else {
+				q.ReviewPolicy = w.reviewPolicyForProject(projectID)
+			}
+		}
 	case "list":
 		if q.ProjectID != "" {
 			q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(q.ProjectID)
@@ -809,10 +829,12 @@ func (w *RequestWorkspaces) ResolveVerifiedCandidateHint(ctx context.Context, re
 
 func needsReviewPolicyForMutation(target store.RequestTarget, in store.RequestInput) bool {
 	switch target.Action {
-	case "request-review", "review-continue", "review-pause", "review-pause-clear":
+	case "request-review", "review-continue", "review-pause", "review-pause-clear",
+		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear":
 		return true
 	case "move":
-		return target.Actor == domain.RequestOwner || in.ReviewAction == domain.CardReviewActionAccept
+		return target.Actor == domain.RequestOwner || in.ReviewAction == domain.CardReviewActionAccept ||
+			in.ReviewAction == domain.CardReviewActionResubmit || in.State == "review"
 	default:
 		return false
 	}
@@ -831,7 +853,7 @@ func (w *RequestWorkspaces) resolveInitialMutatePolicies(ctx context.Context, ta
 			policy = &store.ReviewPolicy{Unavailable: true}
 		}
 	}
-	if target.Action == "run-checks" {
+	if target.Action == "run-checks" || target.Action == "card-run-checks" {
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
 			checksPolicy = w.acceptanceCheckPolicyForProject(projectID)
 		} else {
@@ -884,7 +906,7 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if needsReviewPolicyForMutation(target, in) {
 		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}
-	if target.Action == "run-checks" {
+	if target.Action == "run-checks" || target.Action == "card-run-checks" {
 		checksPolicy = w.acceptanceCheckPolicyForProject(plan.ProjectID)
 	}
 	plan, err = w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
@@ -903,6 +925,23 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy, checksPolicy)
 }
 
+func (w *RequestWorkspaces) verifyWorkspaceForMutation(ctx context.Context, target store.RequestTarget, in store.RequestInput, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {
+	switch plan.Action {
+	case "start":
+		return w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
+	case "prepare-card-workspace":
+		return w.currentManager().PrepareCard(ctx, target.RequestID, plan.CardID, plan.ProjectRoot)
+	case "move":
+		return w.verifyMoveRevision(ctx, plan)
+	default:
+		cardRevs := make([]string, len(plan.CloseCards))
+		for i, c := range plan.CloseCards {
+			cardRevs[i] = c.Revision
+		}
+		return w.currentManager().ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
+	}
+}
+
 func (w *RequestWorkspaces) executeWorkspaceMutation(
 	ctx context.Context,
 	target store.RequestTarget,
@@ -912,8 +951,6 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	policy *store.ReviewPolicy,
 	checksPolicy *store.AcceptanceCheckPolicy,
 ) (store.Result, error) {
-	var verified worktree.VerifiedWorkspace
-	var err error
 	switch plan.Action {
 	case "create":
 		return w.executeCreateWithBasePin(ctx, target, key, in, plan, policy, checksPolicy)
@@ -937,24 +974,17 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 				ProjectRoot:     plan.ProjectRoot,
 			},
 		})
-	case "start":
-		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
-	case "move":
-		verified, err = w.verifyMoveRevision(ctx, plan)
 	case "review-pause", "review-pause-clear":
 		return w.executeReviewPauseWorkspaceMutation(ctx, target, key, in, plan, policy, checksPolicy)
-	case "close", "request-review", "review-continue", "run-checks":
-		cardRevs := make([]string, len(plan.CloseCards))
-		for i, c := range plan.CloseCards {
-			cardRevs[i] = c.Revision
-		}
-		verified, err = w.currentManager().ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
+	case "start", "prepare-card-workspace", "move", "close", "request-review", "review-continue", "run-checks",
+		"card-request-review", "card-review-continue", "card-run-checks":
 	default:
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
 			ReviewPolicy:     policy,
 			AcceptancePolicy: checksPolicy,
 		})
 	}
+	verified, err := w.verifyWorkspaceForMutation(ctx, target, in, plan)
 	if err != nil {
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
@@ -962,35 +992,55 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		RequireReadyWorkspace: true,
 		ExpectedWorkspace:     &verified.Binding,
 		ExpectedMoveRevision:  plan.EffectiveRevision,
+		RequireVerifiedDeps:   len(plan.DepRevisions) > 0,
+		ExpectedDepRevisions:  plan.DepRevisions,
 		ExpectedCloseCards:    plan.CloseCards,
 		ReviewPolicy:          policy,
 		AcceptancePolicy:      checksPolicy,
 	}
-	if plan.Action == "start" {
+	if plan.Action == "start" || plan.Action == "prepare-card-workspace" {
 		return w.store.MutateRequestVerified(ctx, target, key, in, guard)
 	}
 	var result store.Result
 	err = verified.WithLockedTip(ctx, func() error {
-		if plan.Action == "move" && plan.VerifyCandidateTip && len(plan.CloseCards) > 0 {
-			cardRevs := make([]string, len(plan.CloseCards))
-			for i, c := range plan.CloseCards {
-				cardRevs[i] = c.Revision
-			}
-			tip, tipErr := w.currentManager().VerifyCandidateTipForCards(ctx, verified.Binding, cardRevs)
-			if tipErr != nil {
-				return tipErr
-			}
-			if tip == "" {
-				return worktree.ErrWorkspaceNotReady
-			}
-			guard.VerifiedCandidateHead = tip
-			guard.ExpectedAcceptedCards = plan.CloseCards
+		if prepErr := w.validateLockedTipForMutation(ctx, verified.Binding, plan, guard); prepErr != nil {
+			return prepErr
 		}
 		var writeErr error
 		result, writeErr = w.store.MutateRequestVerified(ctx, target, key, in, guard)
 		return writeErr
 	})
 	return result, MapWorkspaceAPIError(err)
+}
+
+func (w *RequestWorkspaces) validateLockedTipForMutation(
+	ctx context.Context,
+	binding store.RequestWorkspace,
+	plan store.RequestMutationPlan,
+	guard *store.RequestCommitGuard,
+) error {
+	if (plan.Action == "move" || plan.Action == "card-request-review" || plan.Action == "card-review-continue") && len(plan.DepRevisions) > 0 {
+		if depErr := w.currentManager().ValidateCardDependenciesAncestry(ctx, binding, plan.EffectiveRevision, plan.DepRevisions); depErr != nil {
+			return depErr
+		}
+	}
+	if plan.Action != "move" || !plan.VerifyCandidateTip || len(plan.CloseCards) == 0 {
+		return nil
+	}
+	cardRevs := make([]string, len(plan.CloseCards))
+	for i, c := range plan.CloseCards {
+		cardRevs[i] = c.Revision
+	}
+	tip, tipErr := w.currentManager().VerifyCandidateTipForCards(ctx, binding, cardRevs)
+	if tipErr != nil {
+		return tipErr
+	}
+	if tip == "" {
+		return worktree.ErrWorkspaceNotReady
+	}
+	guard.VerifiedCandidateHead = tip
+	guard.ExpectedAcceptedCards = plan.CloseCards
+	return nil
 }
 
 func (w *RequestWorkspaces) executeReviewPauseWorkspaceMutation(
@@ -1188,13 +1238,24 @@ func (w *RequestWorkspaces) executeCreateWithBasePin(
 	return w.store.MutateRequestVerified(ctx, target, key, in, guard)
 }
 
-func (w *RequestWorkspaces) VerifyCandidateReviewTip(ctx context.Context, requestID, revision string) error {
+func (w *RequestWorkspaces) VerifyCandidateReviewTip(ctx context.Context, requestID, cardID, revision string) error {
 	if w == nil || w.store == nil || !domain.ValidGitRevision(revision) {
 		return nil
 	}
-	ws, ok, err := w.store.RequestWorkspace(ctx, requestID)
-	if err != nil {
-		return err
+	var ws store.RequestWorkspace
+	var ok bool
+	var err error
+	if cardID != "" {
+		ws, ok, err = w.store.CardWorkspace(ctx, cardID)
+		if err != nil {
+			return err
+		}
+	}
+	if !ok {
+		ws, ok, err = w.store.RequestWorkspace(ctx, requestID)
+		if err != nil {
+			return err
+		}
 	}
 	if !ok || ws.State != store.RequestWorkspaceReady {
 		return nil
@@ -1215,15 +1276,23 @@ func (w *RequestWorkspaces) VerifyCandidateReviewTip(ctx context.Context, reques
 }
 
 func (w *RequestWorkspaces) verifyMoveRevision(ctx context.Context, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {
+	var verified worktree.VerifiedWorkspace
+	var err error
 	if plan.RequireTip {
-		return w.currentManager().ValidateResultRevision(ctx, plan.Workspace, plan.EffectiveRevision)
+		verified, err = w.currentManager().ValidateResultRevision(ctx, plan.Workspace, plan.EffectiveRevision)
+	} else {
+		verified, err = w.currentManager().Verify(ctx, plan.Workspace)
+		if err == nil {
+			err = w.currentManager().ValidateCardRevision(ctx, plan.Workspace, verified.BranchRevision, plan.EffectiveRevision)
+		}
 	}
-	verified, err := w.currentManager().Verify(ctx, plan.Workspace)
 	if err != nil {
 		return worktree.VerifiedWorkspace{}, err
 	}
-	if err := w.currentManager().ValidateCardRevision(ctx, plan.Workspace, verified.BranchRevision, plan.EffectiveRevision); err != nil {
-		return worktree.VerifiedWorkspace{}, err
+	if len(plan.DepRevisions) > 0 {
+		if depErr := w.currentManager().ValidateCardDependenciesAncestry(ctx, plan.Workspace, plan.EffectiveRevision, plan.DepRevisions); depErr != nil {
+			return worktree.VerifiedWorkspace{}, depErr
+		}
 	}
 	return verified, nil
 }

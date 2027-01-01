@@ -695,8 +695,9 @@ func runClaudeCoordinatorMixedTest(t *testing.T, cli, python, script string) {
 	created, err := env.f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: env.project.ID,
-		Goal:      "Mixed run 1: Claude coordinator and Codex developer",
+		ProjectID:       env.project.ID,
+		Goal:            "Mixed run 1: Claude coordinator and Codex developer",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -738,8 +739,9 @@ func runClaudeDeveloperMixedTest(t *testing.T, cli, python, script string) {
 	created, err := env.f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: env.project.ID,
-		Goal:      "Mixed run 2: Codex coordinator and Claude developer",
+		ProjectID:       env.project.ID,
+		Goal:            "Mixed run 2: Codex coordinator and Claude developer",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -820,8 +822,9 @@ func assertSingleSetupBlock(t *testing.T, env *mixedClaudeEnv, goal, failureKind
 	created, err := env.f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: env.project.ID,
-		Goal:      goal,
+		ProjectID:       env.project.ID,
+		Goal:            goal,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

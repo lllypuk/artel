@@ -61,6 +61,11 @@ func acpBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.Bl
 }
 
 func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
+	if found, active, err := cardReviewBlockSourceActiveByReviewIDTx(ctx, tx, r.RequestID, r.Participant, r.ReviewID, r.EventID); err != nil {
+		return false, err
+	} else if found {
+		return active, nil
+	}
 	hasReviews, err := hasTable(ctx, tx, "request_reviews")
 	if err != nil || !hasReviews {
 		return false, err
@@ -144,18 +149,36 @@ func sanitizeFindingSeverityCounts(findings []domain.RequestReviewFinding) map[s
 
 func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (*domain.BlockReactionReviewContext, string, error) {
 	var raw []byte
+	var rv domain.RequestReview
+	var cardID string
+	var totalRounds int
 	err := tx.QueryRowContext(ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", r.RequestID, r.ReviewID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, domain.BlockCauseReviewError, nil
+		if hasCardRev, hErr := hasTable(ctx, tx, "card_reviews"); hErr == nil && hasCardRev {
+			var cardRaw []byte
+			if cErr := tx.QueryRowContext(ctx, "SELECT record FROM card_reviews WHERE request_id=? AND id=?", r.RequestID, r.ReviewID).Scan(&cardRaw); cErr == nil {
+				var crv domain.CardReview
+				if uErr := json.Unmarshal(cardRaw, &crv); uErr != nil {
+					return nil, "", uErr
+				}
+				cardID = crv.CardID
+				rv = cardReviewToRequestReviewProjection(crv)
+				totalRounds, cErr = countCardUsedReviewRoundsTx(ctx, tx, r.RequestID, crv.CardID)
+				if cErr != nil {
+					return nil, "", cErr
+				}
+				err = nil
+			}
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, domain.BlockCauseReviewError, nil
+		}
+	} else if err == nil {
+		if uErr := json.Unmarshal(raw, &rv); uErr != nil {
+			return nil, "", uErr
+		}
+		totalRounds, err = countUsedReviewRoundsTx(ctx, tx, r.RequestID)
 	}
-	if err != nil {
-		return nil, "", err
-	}
-	var rv domain.RequestReview
-	if err := json.Unmarshal(raw, &rv); err != nil {
-		return nil, "", err
-	}
-	totalRounds, err := countUsedReviewRoundsTx(ctx, tx, r.RequestID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -163,6 +186,7 @@ func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockRe
 	causeCode := classifyReviewBlockCause(rv, limitReached)
 	ctxOut := &domain.BlockReactionReviewContext{
 		ReviewID:              rv.ID,
+		CardID:                cardID,
 		Round:                 rv.Round,
 		Cycle:                 rv.Cycle,
 		TotalRounds:           totalRounds,
@@ -431,7 +455,64 @@ func buildAcceptanceCheckBlockContextTx(ctx context.Context, tx *sql.Tx, r domai
 			return nil, "", err
 		}
 	}
+	if cardCtx, cardCause, found, cErr := buildCardAcceptanceCheckBlockContextTx(ctx, tx, r, checkRunID); cErr != nil {
+		return nil, "", cErr
+	} else if found {
+		return cardCtx, cardCause, nil
+	}
 	return nil, classifyAcceptanceCheckBlockCause(domain.AcceptanceCheckRunState(checkState)), nil
+}
+
+func buildCardAcceptanceCheckBlockContextTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	r domain.BlockReaction,
+	checkRunID string,
+) (*domain.BlockReactionAcceptanceCheckContext, string, bool, error) {
+	hasCardRuns, err := hasTable(ctx, tx, "card_acceptance_runs")
+	if err != nil || !hasCardRuns {
+		return nil, "", false, err
+	}
+	runID := checkRunID
+	if runID == "" {
+		if _, parsedRunID, _, ok := parseCardAcceptanceSourceID(r.SourceID); ok {
+			runID = parsedRunID
+		}
+	}
+	if runID == "" {
+		return nil, "", false, nil
+	}
+	row := tx.QueryRowContext(ctx, `SELECT `+cardAcceptanceRunCols+` FROM card_acceptance_runs WHERE request_id=? AND id=?`, r.RequestID, runID)
+	run, err := scanCardAcceptanceRunRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	checkKind := string(domain.AcceptanceCheckKindIntegration)
+	if run.ArtifactDigest != "" {
+		checkKind = string(domain.AcceptanceCheckKindArtifact)
+	}
+	if criteria, cErr := loadRequestAcceptanceCriteriaTx(ctx, tx, run.RequestID, run.ProjectID); cErr != nil {
+		return nil, "", false, cErr
+	} else if criteria != nil {
+		for _, chk := range criteria.Checks {
+			if chk.ID == run.CheckID {
+				checkKind = string(chk.Kind)
+				break
+			}
+		}
+	}
+	return &domain.BlockReactionAcceptanceCheckContext{
+		CheckRunID: run.ID,
+		CheckID:    run.CheckID,
+		CheckKind:  checkKind,
+		CheckState: string(run.State),
+		Profile:    run.VerifierProfile,
+		Revision:   run.Revision,
+		Summary:    run.Summary,
+	}, classifyAcceptanceCheckBlockCause(run.State), true, nil
 }
 
 // ScopedBlockReactionEventQuery filters work_blocked events for one active binding.

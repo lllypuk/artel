@@ -416,3 +416,89 @@ func TestStatusPrintsReviewBudgetPauseAndExhaustedWithoutBlock(t *testing.T) {
 		}
 	}
 }
+
+// Observable failure: in task_result_v1, artel status must render per-card
+// review budget exhaustion (with --card budget command), dependency wait reason,
+// MR publication wait, and request-level X/Y task progress without falsely
+// marking sibling cards as blocked by a request-wide review limit.
+func TestStatusTaskResultPerCardBudgetDependencyAndProgressHints(t *testing.T) {
+	reqID := uuid.NewV4().String()
+	cardA := uuid.NewV4().String()
+	cardB := uuid.NewV4().String()
+	cardC := uuid.NewV4().String()
+	cardM := uuid.NewV4().String()
+
+	progress := &domain.RequestTaskProgress{
+		Total: 4, Completed: 1, AcceptedLocally: 2, AwaitingPublication: 1, Remaining: 3,
+	}
+	report := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				ID: "card:" + cardA, Kind: "card", ProjectName: "demo",
+				RequestID: reqID, RequestShortID: 101, RequestGoal: "Multi-deliverable task_result_v1",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardA, CardShortID: 102, Title: "Task A", BoardStage: "done",
+				RequestTaskProgress: progress,
+				CardResultState: &domain.CardResultState{
+					CardID: cardA, AcceptedResultVersion: 1,
+					AcceptanceState: domain.CardAcceptanceStateAccepted,
+					DeliveryTarget:  domain.DeliveryTargetLocal,
+				},
+			},
+			{
+				ID: "card:" + cardB, Kind: "card", ProjectName: "demo",
+				RequestID: reqID, RequestShortID: 101, RequestGoal: "Multi-deliverable task_result_v1",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardB, CardShortID: 103, Title: "Task B", BoardStage: "review",
+				RequestTaskProgress: progress,
+				Blocked: &store.KanbanBlocker{
+					Participant: cardB, Role: "developer", CardID: &cardB, CardShortID: 103,
+					BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_failed",
+				},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+				},
+			},
+			{
+				ID: "card:" + cardC, Kind: "card", ProjectName: "demo",
+				RequestID: reqID, RequestShortID: 101, RequestGoal: "Multi-deliverable task_result_v1",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardC, CardShortID: 104, Title: "Task C", BoardStage: "planned",
+				WaitReason:          "card_dependency",
+				RequestTaskProgress: progress,
+				CardDependencies: []store.KanbanCardDependency{
+					{CardID: cardB, CardShortID: 103, Satisfied: false},
+				},
+			},
+			{
+				ID: "card:" + cardM, Kind: "card", ProjectName: "demo",
+				RequestID: reqID, RequestShortID: 101, RequestGoal: "Multi-deliverable task_result_v1",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardM, CardShortID: 105, Title: "Task M", BoardStage: "delivery",
+				RequestTaskProgress: progress,
+				CardResultState: &domain.CardResultState{
+					CardID: cardM, AcceptedResultVersion: 1,
+					AcceptanceState:  domain.CardAcceptanceStateAccepted,
+					DeliveryTarget:   domain.DeliveryTargetMR,
+					PublicationState: domain.CardPublicationStateAwaitingPublishApproval,
+				},
+			},
+		},
+	}
+
+	var out bytes.Buffer
+	if code := printStatusText(&out, report, "demo", store.ClosedFilterRecent); code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"(1/4)",
+		"ревью задачи 5/5 · лимит исчерпан · осталось грантов: 3 · бюджет: artelctl requests review-budget --request " + reqID + " --card " + cardB,
+		"ждёт зависимость: #103",
+		"принято локально (v1) · публикация MR: awaiting_publish_approval",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status output missing %q:\n%s", want, text)
+		}
+	}
+}

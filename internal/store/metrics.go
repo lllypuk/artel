@@ -807,7 +807,7 @@ func cardDepsReady(req loadedRequest, card loadedCard, ds metricsDataset) bool {
 		memo := make(map[string]bool, len(domainCards))
 		visiting := make(map[string]bool, len(domainCards))
 		for _, depID := range card.DependsOn {
-			if !cardAcceptanceValid(depID, domainCards, memo, visiting) {
+			if !cardAcceptanceValidForProtocol(req.ProtocolVersion, depID, domainCards, memo, visiting) {
 				return false
 			}
 		}
@@ -2249,7 +2249,7 @@ func depUnfinishedIntervals(protocolVersion string, dep loadedCard, exists bool,
 	if !exists {
 		return full, full
 	}
-	if protocolVersion == domain.RequestProtocolReviewFlow {
+	if domain.ProtocolUsesReviewFlow(protocolVersion) {
 		return reviewFlowDepUnfinishedIntervals(dep, trs, start, horizon)
 	}
 	if len(trs) == 0 {
@@ -2405,7 +2405,7 @@ func buildLiveDepWaits(ds metricsDataset, asOf time.Time, cardOnly string) []Liv
 			memo := make(map[string]bool, len(domainCards))
 			visiting := make(map[string]bool, len(domainCards))
 			for _, depID := range c.DependsOn {
-				if !cardAcceptanceValid(depID, domainCards, memo, visiting) {
+				if !cardAcceptanceValidForProtocol(req.ProtocolVersion, depID, domainCards, memo, visiting) {
 					unfinished = append(unfinished, depID)
 				}
 			}
@@ -3492,7 +3492,7 @@ func isReworkReturn(tr loadedTransition) bool {
 }
 
 func isReviewSubmissionForProtocol(protocolVersion string, tr loadedTransition) bool {
-	if protocolVersion == domain.RequestProtocolReviewFlow {
+	if domain.ProtocolUsesReviewFlow(protocolVersion) {
 		if tr.Action != "" {
 			return tr.Action == domain.CardTransitionActionSubmit || tr.Action == domain.CardTransitionActionResubmit
 		}
@@ -3502,15 +3502,15 @@ func isReviewSubmissionForProtocol(protocolVersion string, tr loadedTransition) 
 }
 
 func isReviewReturnForProtocol(protocolVersion string, tr loadedTransition) bool {
-	if protocolVersion == domain.RequestProtocolReviewFlow {
+	if domain.ProtocolUsesReviewFlow(protocolVersion) {
 		return tr.Action == domain.CardTransitionActionRework && tr.From == "review"
 	}
 	return tr.From == "review" && tr.To == "development"
 }
 
 func isReworkReturnForProtocol(protocolVersion string, tr loadedTransition) bool {
-	if protocolVersion == domain.RequestProtocolReviewFlow {
-		return tr.Action == domain.CardTransitionActionRework && domain.CardReviewStage(tr.From)
+	if domain.ProtocolUsesReviewFlow(protocolVersion) {
+		return tr.Action == domain.CardTransitionActionRework && (domain.CardReviewStage(tr.From) || tr.From == "done")
 	}
 	return isReworkReturn(tr)
 }

@@ -41,6 +41,7 @@ func seedAcceptanceCheckRequest(t *testing.T, s *Store, projPolicy, reqChecks []
 	reqRes, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
 		ProjectID:        proj.ID,
 		Goal:             "Local HTML form with JS bundle, real temp DB restart and browser check",
+		ProtocolVersion:  domain.RequestProtocolReviewFlow,
 		AcceptanceChecks: reqChecks,
 	})
 	if err != nil {

@@ -325,14 +325,14 @@ func reviewFlowTransitionAccepted(prevAccepted bool, tr loadedTransition) bool {
 }
 
 func (tl cardTimeline) dependencyAvailableIntervals() ([]timeInterval, bool) {
-	if tl.protocolVersion == domain.RequestProtocolReviewFlow {
+	if domain.ProtocolUsesReviewFlow(tl.protocolVersion) {
 		return tl.depReadyIntervals, tl.depReadyUnknownTime
 	}
 	return tl.doneIntervals, tl.completedUnknownTime
 }
 
 func (tl cardTimeline) currentDepAvailableSince() *time.Time {
-	if tl.protocolVersion == domain.RequestProtocolReviewFlow {
+	if domain.ProtocolUsesReviewFlow(tl.protocolVersion) {
 		if tl.depReadyUnknownTime || len(tl.depReadyIntervals) == 0 {
 			return nil
 		}
@@ -355,7 +355,7 @@ func buildCardTimeline(card loadedCard, protocolVersion string, transitions []lo
 			tl.depReadyUnknownTime = true
 			return tl
 		}
-		if protocolVersion == domain.RequestProtocolReviewFlow && card.toDomainCard().HasValidAcceptance() {
+		if domain.ProtocolUsesReviewFlow(protocolVersion) && card.toDomainCard().HasValidAcceptance() {
 			tl.depReadyUnknownTime = true
 		}
 		if card.CreatedAt != nil {
@@ -401,7 +401,7 @@ func addTransitionSegments(tl *cardTimeline, card loadedCard, protocolVersion st
 		if segEnd.Before(segStart) {
 			segEnd = segStart
 		}
-		if protocolVersion == domain.RequestProtocolReviewFlow {
+		if domain.ProtocolUsesReviewFlow(protocolVersion) {
 			accepted = reviewFlowTransitionAccepted(accepted, tr)
 			if accepted {
 				tl.depReadyIntervals = appendContiguousInterval(tl.depReadyIntervals, timeInterval{start: segStart, end: segEnd})
@@ -420,7 +420,7 @@ func addTransitionSegments(tl *cardTimeline, card loadedCard, protocolVersion st
 	if card.State == "done" && tl.completedAt == nil {
 		tl.completedUnknownTime = true
 	}
-	if protocolVersion == domain.RequestProtocolReviewFlow && (card.State == "done" || card.toDomainCard().HasValidAcceptance()) && !accepted {
+	if domain.ProtocolUsesReviewFlow(protocolVersion) && (card.State == "done" || card.toDomainCard().HasValidAcceptance()) && !accepted {
 		tl.depReadyUnknownTime = true
 	}
 }

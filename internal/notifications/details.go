@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -68,6 +69,16 @@ func FetchNotificationDetails(ctx context.Context, client *Client, notificationI
 	return out, nil
 }
 
+func cardReviewAlertCardID(sourceID, participant string) string {
+	if cardID, _, ok := domain.ParseCardReviewSourceID(sourceID); ok && isCanonicalUUID(cardID) {
+		return cardID
+	}
+	if strings.HasPrefix(sourceID, "card-review:") && isCanonicalUUID(participant) {
+		return participant
+	}
+	return ""
+}
+
 func buildDetailsCommands(n domain.RequestNotification) NotificationDetailsCommands {
 	cmds := NotificationDetailsCommands{
 		ShowNotification: fmt.Sprintf("artelctl notifications show --notification %s", n.ID),
@@ -83,7 +94,11 @@ func buildDetailsCommands(n domain.RequestNotification) NotificationDetailsComma
 	case domain.NotificationKindWorkBlocked:
 		cmds.RequestChannel = fmt.Sprintf("artelctl requests channel --request %s", n.RequestID)
 		if n.BlockSource == domain.RequestBlockSourceReview && isCanonicalUUID(n.ReviewID) {
-			cmds.ShowReview = fmt.Sprintf("artelctl requests review --request %s --review %s", n.RequestID, n.ReviewID)
+			if cardID := cardReviewAlertCardID(n.SourceID, n.Participant); cardID != "" {
+				cmds.ShowReview = fmt.Sprintf("artelctl requests review --request %s --card %s --review %s", n.RequestID, cardID, n.ReviewID)
+			} else {
+				cmds.ShowReview = fmt.Sprintf("artelctl requests review --request %s --review %s", n.RequestID, n.ReviewID)
+			}
 		}
 	case domain.NotificationKindRequestCompleted:
 		cmds.ShowResult = fmt.Sprintf("artelctl requests result --request %s", n.RequestID)
@@ -108,18 +123,7 @@ func populateKindDetails(ctx context.Context, client *Client, n domain.RequestNo
 		if n.BlockSource != domain.RequestBlockSourceReview || !isCanonicalUUID(n.ReviewID) {
 			return nil
 		}
-		rv, err := client.GetRequestReview(ctx, n.RequestID, n.ReviewID)
-		if err != nil {
-			if errors.Is(err, ErrResponseTooLarge) {
-				out.ReviewOmitted = true
-				return nil
-			}
-			if !IsNotFound(err) {
-				return err
-			}
-			return nil
-		}
-		out.Review = &rv
+		return populateReviewDetail(ctx, client, n, out)
 	case domain.NotificationKindRequestCompleted:
 		out.DeliveryBoundary = "local_git_revision_only"
 		outcome, err := client.GetRequestOutcome(ctx, n.RequestID)
@@ -131,5 +135,33 @@ func populateKindDetails(ctx context.Context, client *Client, n domain.RequestNo
 		}
 		out.Outcome = &outcome
 	}
+	return nil
+}
+
+func populateReviewDetail(ctx context.Context, client *Client, n domain.RequestNotification, out *NotificationDetails) error {
+	var (
+		rv  domain.RequestReview
+		err error
+	)
+	if cardID := cardReviewAlertCardID(n.SourceID, n.Participant); cardID != "" {
+		var crv domain.CardReview
+		crv, err = client.GetCardReview(ctx, n.RequestID, cardID, n.ReviewID)
+		if err == nil {
+			rv = crv.ToRequestReview()
+		}
+	} else {
+		rv, err = client.GetRequestReview(ctx, n.RequestID, n.ReviewID)
+	}
+	if err != nil {
+		if errors.Is(err, ErrResponseTooLarge) {
+			out.ReviewOmitted = true
+			return nil
+		}
+		if !IsNotFound(err) {
+			return err
+		}
+		return nil
+	}
+	out.Review = &rv
 	return nil
 }

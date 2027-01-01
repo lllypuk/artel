@@ -193,8 +193,9 @@ func TestFollowUpFromVerifiedRevisionIgnoresHeadDriftAndDeniesDeliveryInheritanc
 	// Create parent request A with an extra browser check, pass art_js, waive br_form.
 	resA, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
 		uuid.NewV4().String(), store.RequestInput{
-			ProjectID: proj.ID,
-			Goal:      "parent feature A",
+			ProjectID:       proj.ID,
+			Goal:            "parent feature A",
+			ProtocolVersion: domain.RequestProtocolReviewFlow,
 			AcceptanceChecks: []domain.AcceptanceCheckSpec{
 				{ID: "br_form", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
 			},
@@ -349,7 +350,7 @@ func TestSeparatedProgressSummaryDistinguishesCardsChecksEnvAndResult(t *testing
 	ws := NewRequestWorkspacesWithRuntime(s, dataDir, rt)
 
 	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "status taxonomy"})
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "status taxonomy", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,7 +573,7 @@ func TestNavigatorEdgeCasesTeamChangeAndNotesOverflow(t *testing.T) {
 
 	// Create and close parent request.
 	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "parent"})
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "parent", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +629,7 @@ func TestWorktreeCleanupPreviewConfirmSafetyAndPostCleanupFollowUp(t *testing.T)
 
 	createReq := func(goal string) string {
 		res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: goal})
+			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -974,7 +975,7 @@ func TestRevmux01ProgressAndFollowUpHardening(t *testing.T) {
 	ws := NewRequestWorkspacesWithRuntime(s, dataDir, rt)
 
 	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "revmux01 hardening"})
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "revmux01 hardening", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1094,7 +1095,7 @@ func TestWorktreeCleanupCrashRecoveryAndIntentResume(t *testing.T) {
 	// 1. Create and merge two closed requests R1 and R2.
 	mkMerged := func(name string) (string, string, domain.Request) {
 		res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: name})
+			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: name, ProtocolVersion: domain.RequestProtocolReviewFlow})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1232,7 +1233,7 @@ func TestRevmux03CleanupIndexLockMovedWorktreeAndEmptyAdminDir(t *testing.T) {
 
 	mkMerged := func(name string) (string, string) {
 		res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: name})
+			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: name, ProtocolVersion: domain.RequestProtocolReviewFlow})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1363,7 +1364,7 @@ func TestMultiCardWaiverOnlyProgressUsesGitVerifiedBoundBranchTip(t *testing.T) 
 	ws := NewRequestWorkspaces(s, dataDir)
 
 	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "multi-card waiver tip"})
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "multi-card waiver tip", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1483,7 +1484,7 @@ func TestWorktreeCleanupRefusesNestedGitRepoInTrackedSubdir(t *testing.T) {
 	ws := NewRequestWorkspaces(s, dataDir)
 
 	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
-		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "nested git check"})
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "nested git check", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}

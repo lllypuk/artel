@@ -723,8 +723,27 @@ func mcpArgStringSlice(args map[string]json.RawMessage, name string, required bo
 	return v, true, nil
 }
 
+func mcpToolSupportsOptionalCard(name string) bool {
+	switch name {
+	case "artel_reviews", "artel_review", "artel_request_review", "artel_checks", "artel_run_checks":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildMCPToolHTTP(spec mcpToolSpec, requestID string, args map[string]json.RawMessage) (string, string, any, error) {
 	path := "/acp/v1/requests/" + requestID + spec.PathSuffix
+	if mcpToolSupportsOptionalCard(spec.Name) {
+		if card, ok, err := mcpArgString(args, "card", false); err != nil {
+			return "", "", nil, err
+		} else if ok && card != "" {
+			if !validCanonicalID(card) {
+				return "", "", nil, errors.New("invalid card identifier")
+			}
+			path = "/acp/v1/requests/" + requestID + "/cards/" + card + spec.PathSuffix
+		}
+	}
 	if strings.Contains(path, "{card}") {
 		card, _, err := mcpArgString(args, "card", true)
 		if err != nil {
@@ -841,7 +860,7 @@ func appendMCPChecksQuery(q url.Values, args map[string]json.RawMessage) error {
 
 func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values, error) {
 	q := url.Values{}
-	if toolName == "artel_plan" {
+	if toolName == "artel_plan" || toolName == "artel_card_results" {
 		if v, ok, err := mcpArgInt64(args, "version", false); err != nil {
 			return nil, err
 		} else if ok {
@@ -850,7 +869,9 @@ func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values
 			}
 			q.Set("version", strconv.FormatInt(v, 10))
 		}
-		return q, nil
+		if toolName == "artel_plan" {
+			return q, nil
+		}
 	}
 	if toolName == "artel_checks" {
 		if err := appendMCPChecksQuery(q, args); err != nil {
@@ -934,6 +955,21 @@ func buildMCPMoveBody(args map[string]json.RawMessage) (map[string]any, error) {
 		}
 		body["review_action"] = ra
 	}
+	if ev, ok, err := mcpArgString(args, "evidence", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["evidence"] = ev
+	}
+	if ac, ok, err := mcpArgString(args, "artifact_content", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["artifact_content"] = ac
+	}
+	if mt, ok, err := mcpArgString(args, "artifact_media_type", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["artifact_media_type"] = mt
+	}
 	return body, nil
 }
 
@@ -976,6 +1012,18 @@ func buildMCPAddCardBody(args map[string]json.RawMessage) (map[string]any, error
 		return nil, err
 	} else if ok {
 		body["consultation"] = cons
+	}
+	if rawSpec, ok := args["spec"]; ok {
+		if bytes.Equal(bytes.TrimSpace(rawSpec), []byte("null")) {
+			return nil, errors.New("spec must not be null")
+		}
+		var spec domain.TaskSpec
+		dec := json.NewDecoder(bytes.NewReader(rawSpec))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&spec); err != nil {
+			return nil, errors.New("spec must be a valid task spec object")
+		}
+		body["spec"] = &spec
 	}
 	return body, nil
 }
@@ -1084,8 +1132,8 @@ func buildMCPRequestReviewBody(args map[string]json.RawMessage) (map[string]any,
 	if scope, ok, err := mcpArgString(args, "review_scope", false); err != nil {
 		return nil, err
 	} else if ok {
-		if scope != "request" && scope != "chain" {
-			return nil, errors.New("review_scope must be request or chain")
+		if scope != "request" && scope != "chain" && scope != "task" && scope != "integration" {
+			return nil, errors.New("review_scope must be request, chain, task, or integration")
 		}
 		body["review_scope"] = scope
 	}
@@ -1093,15 +1141,36 @@ func buildMCPRequestReviewBody(args map[string]json.RawMessage) (map[string]any,
 }
 
 func buildMCPRunChecksBody(args map[string]json.RawMessage) (map[string]any, error) {
-	rev, _, err := mcpArgString(args, "revision", true)
+	_, hasCard, err := mcpArgString(args, "card", false)
 	if err != nil {
 		return nil, err
 	}
-	body := map[string]any{"revision": rev}
+	rev, hasRev, err := mcpArgString(args, "revision", !hasCard)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{}
+	if hasRev {
+		body["revision"] = rev
+	}
 	if cv, ok, err := mcpArgStringSlice(args, "card_versions", false); err != nil {
 		return nil, err
 	} else if ok {
+		if hasCard {
+			return nil, errors.New("card_versions is only supported for request-level checks; omit it when card is provided")
+		}
 		body["card_versions"] = cv
+	}
+	if erv, ok, err := mcpArgInt64(args, "expected_result_version", false); err != nil {
+		return nil, err
+	} else if ok {
+		if !hasCard {
+			return nil, errors.New("expected_result_version is only supported when card is provided")
+		}
+		if erv < 1 {
+			return nil, errors.New("expected_result_version must be positive")
+		}
+		body["expected_result_version"] = erv
 	}
 	return body, nil
 }
@@ -1144,10 +1213,6 @@ func buildMCPRunTechOpBody(args map[string]json.RawMessage) (map[string]any, err
 }
 
 func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) {
-	rev, _, err := mcpArgString(args, "revision", true)
-	if err != nil {
-		return nil, err
-	}
 	verif, _, err := mcpArgString(args, "verification", true)
 	if err != nil {
 		return nil, err
@@ -1156,7 +1221,12 @@ func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) 
 	if err != nil {
 		return nil, err
 	}
-	body := map[string]any{"revision": rev, "verification": verif, "summary": summary}
+	body := map[string]any{"verification": verif, "summary": summary}
+	if rev, ok, err := mcpArgString(args, "revision", false); err != nil {
+		return nil, err
+	} else if ok && rev != "" {
+		body["revision"] = rev
+	}
 	if cv, ok, err := mcpArgStringSlice(args, "card_versions", false); err != nil {
 		return nil, err
 	} else if ok {
@@ -1369,6 +1439,19 @@ var mcpToolCatalog = []mcpToolSpec{
 		AllowedArgs: mcpAllowed("card"),
 	},
 	{
+		Name:        "artel_card_results",
+		Description: "List immutable versioned deliverable results recorded for one task card (or direct upstream dependency card). Supports after/limit pagination and exact version lookup.",
+		Method:      http.MethodGet,
+		PathSuffix:  "/cards/{card}/results",
+		Schema: mcpSchema(map[string]any{
+			"card":    mcpStrProp("Canonical card UUID"),
+			"after":   mcpIntProp("Optional result_version pagination cursor from next_after"),
+			"limit":   mcpIntProp("Optional maximum results per page (1..50)"),
+			"version": mcpIntProp("Optional exact positive result_version to fetch"),
+		}, "card"),
+		AllowedArgs: mcpAllowed("card", "after", "limit", "version"),
+	},
+	{
 		Name:        "artel_transitions",
 		Description: "List transition history for one card (paginated via after/limit).",
 		Method:      http.MethodGet,
@@ -1387,15 +1470,18 @@ var mcpToolCatalog = []mcpToolSpec{
 		PathSuffix:  "/cards/{card}/transition",
 		LongTimeout: true,
 		Schema: mcpSchema(map[string]any{
-			"card":             mcpStrProp("Canonical card UUID"),
-			"state":            mcpStrProp("Target card stage (planned, development, review, testing, pull_request, release, done)"),
-			"expected_version": mcpIntProp("Current card version for optimistic concurrency"),
-			"reason":           mcpStrProp("Optional transition or review reason"),
-			"revision":         mcpStrProp("Full local git commit SHA when submitting or resubmitting to review"),
-			"review_action":    mcpStrProp("Optional review_flow_v1 action: accept, rework, or resubmit"),
-			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
+			"card":                mcpStrProp("Canonical card UUID"),
+			"state":               mcpStrProp("Target card stage (planned, development, review, testing, pull_request, release, done)"),
+			"expected_version":    mcpIntProp("Current card version for optimistic concurrency"),
+			"reason":              mcpStrProp("Optional transition or review reason"),
+			"revision":            mcpStrProp("Full local git commit SHA when submitting or resubmitting to review"),
+			"review_action":       mcpStrProp("Optional review_flow_v1 action: accept, rework, or resubmit"),
+			"evidence":            mcpStrProp("Verification evidence recorded on immutable task_result_v1 CardResult (required when submitting deliverable_kind=artifact cards; optional for git cards)"),
+			"artifact_content":    mcpStrProp("UTF-8 deliverable content for deliverable_kind=artifact task_result_v1 cards (max 192 KiB)"),
+			"artifact_media_type": mcpStrProp("Optional media type for artifact_content (defaults to text/markdown)"),
+			"idempotency_key":     mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
 		}, "card", "state", "expected_version"),
-		AllowedArgs: mcpAllowed("card", "state", "expected_version", "reason", "revision", "review_action", "idempotency_key"),
+		AllowedArgs: mcpAllowed("card", "state", "expected_version", "reason", "revision", "review_action", "evidence", "artifact_content", "artifact_media_type", "idempotency_key"),
 	},
 	{
 		Name:        "artel_submit_candidate",
@@ -1464,17 +1550,29 @@ var mcpToolCatalog = []mcpToolSpec{
 	},
 	{
 		Name:            "artel_add_card",
-		Description:     "Coordinator only: create a planned card with optional dependencies and consultation hold.",
+		Description:     "Coordinator only: create a planned card with optional dependencies, consultation hold, and task_result_v1 deliverable spec.",
 		Method:          http.MethodPost,
 		PathSuffix:      "/cards",
 		CoordinatorOnly: true,
 		Schema: mcpSchema(map[string]any{
-			"title":           mcpStrProp("Card title"),
-			"depends_on":      mcpStrArrayProp("Optional list of prerequisite card UUIDs"),
-			"consultation":    mcpBoolProp("Hold card in consultation=pending before development"),
+			"title":        mcpStrProp("Card title"),
+			"depends_on":   mcpStrArrayProp("Optional list of prerequisite card UUIDs"),
+			"consultation": mcpBoolProp("Hold card in consultation=pending before development"),
+			"spec": map[string]any{
+				"type":        "object",
+				"description": "Required under task_result_v1 (optional in legacy protocols): executable deliverable contract with required expected_result, acceptance_criteria, and verification_method, plus optional subject, deliverable_kind (git|artifact), and delivery_target (local|mr).",
+				"properties": map[string]any{
+					"subject":             mcpStrProp("Optional subject/scope summary"),
+					"expected_result":     mcpStrProp("Required under task_result_v1: concrete independently acceptable outcome"),
+					"deliverable_kind":    mcpStrProp("Optional: git (default on git projects) or artifact (default on workspace_mode=none projects)"),
+					"delivery_target":     mcpStrProp("Optional: local (default) or mr (git tasks only)"),
+					"acceptance_criteria": mcpStrProp("Required under task_result_v1: non-empty acceptance criteria description string"),
+					"verification_method": mcpStrProp("Required under task_result_v1: how the result is verified before acceptance"),
+				},
+			},
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "title"),
-		AllowedArgs: mcpAllowed("title", "depends_on", "consultation", "idempotency_key"),
+		AllowedArgs: mcpAllowed("title", "depends_on", "consultation", "spec", "idempotency_key"),
 	},
 	{
 		Name:            "artel_approve_card",
@@ -1540,69 +1638,77 @@ var mcpToolCatalog = []mcpToolSpec{
 	},
 	{
 		Name:            "artel_reviews",
-		Description:     "Coordinator only: list external revmux review rounds on the current request.",
+		Description:     "Coordinator only: list external revmux review rounds on the current request (or on one card when card is provided in task_result_v1).",
 		Method:          http.MethodGet,
 		PathSuffix:      "/reviews",
 		CoordinatorOnly: true,
 		Schema: mcpSchema(map[string]any{
+			"card":  mcpStrProp("Optional canonical card UUID for per-task reviews in task_result_v1"),
 			"after": mcpIntProp("Integer pagination cursor from next_after"),
 			"limit": mcpIntProp("Maximum items to return"),
 		}),
-		AllowedArgs: mcpAllowed("after", "limit"),
+		AllowedArgs: mcpAllowed("card", "after", "limit"),
 	},
 	{
 		Name:            "artel_review",
-		Description:     "Coordinator only: inspect one external revmux review round by UUID.",
+		Description:     "Coordinator only: inspect one external revmux review round by UUID (pass card for per-task reviews in task_result_v1).",
 		Method:          http.MethodGet,
 		PathSuffix:      "/reviews/{review}",
 		CoordinatorOnly: true,
-		Schema:          mcpSchema(map[string]any{"review": mcpStrProp("Canonical review UUID")}, "review"),
-		AllowedArgs:     mcpAllowed("review"),
+		Schema: mcpSchema(map[string]any{
+			"card":   mcpStrProp("Optional canonical card UUID for per-task review in task_result_v1"),
+			"review": mcpStrProp("Canonical review UUID"),
+		}, "review"),
+		AllowedArgs: mcpAllowed("card", "review"),
 	},
 	{
 		Name:            "artel_request_review",
-		Description:     "Coordinator only: request an external revmux review round for the verified local revision.",
+		Description:     "Coordinator only: request an external revmux review round for the verified local revision (pass card for per-task review in task_result_v1).",
 		Method:          http.MethodPost,
 		PathSuffix:      "/reviews",
 		CoordinatorOnly: true,
 		LongTimeout:     true,
 		Schema: mcpSchema(map[string]any{
+			"card":            mcpStrProp("Optional canonical card UUID for per-task review in task_result_v1"),
 			"revision":        mcpStrProp("Full verified local commit SHA"),
 			"verification":    mcpStrProp("Verification summary for the revision"),
 			"card_versions":   mcpStrArrayProp("Optional integrated card versions as CARD_UUID@VERSION"),
 			"retry_of":        mcpStrProp("Optional prior degraded review UUID when retrying"),
-			"review_scope":    mcpStrProp("Optional diff scope: request (default workspace base to head) or chain (continuation root base to head on follow-ups)"),
+			"review_scope":    mcpStrProp("Optional diff scope: task/chain (for card reviews) or request/chain/integration (for request reviews)"),
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "revision", "verification"),
-		AllowedArgs: mcpAllowed("revision", "verification", "card_versions", "retry_of", "review_scope", "idempotency_key"),
+		AllowedArgs: mcpAllowed("card", "revision", "verification", "card_versions", "retry_of", "review_scope", "idempotency_key"),
 	},
 	{
 		Name:        "artel_checks",
-		Description: "Inspect required pre-close acceptance check criteria, latest run statuses, and waivers for the current request (optional revision, after, limit, waivers_after, waivers_limit).",
+		Description: "Inspect required acceptance check criteria, latest run statuses, and waivers for the current request or one card (pass card for per-task checks in task_result_v1; waivers_after/waivers_limit are request-level only).",
 		Method:      http.MethodGet,
 		PathSuffix:  "/checks",
 		Schema: mcpSchema(map[string]any{
-			"revision":      mcpStrProp("Optional exact commit SHA to inspect check outcomes against"),
+			"card":          mcpStrProp("Optional canonical card UUID for per-task checks in task_result_v1"),
+			"revision":      mcpStrProp("Optional exact commit SHA to inspect check outcomes against (Git requests/cards only)"),
 			"after":         mcpIntProp("Optional integer pagination cursor from runs_next_after"),
 			"limit":         mcpIntProp("Optional maximum runs to return"),
-			"waivers_after": mcpIntProp("Optional integer pagination cursor from waivers_next_after"),
-			"waivers_limit": mcpIntProp("Optional maximum waivers to return"),
+			"waivers_after": mcpIntProp("Optional integer pagination cursor from waivers_next_after (request-level only)"),
+			"waivers_limit": mcpIntProp("Optional maximum waivers to return (request-level only)"),
 		}),
-		AllowedArgs: mcpAllowed("revision", "after", "limit", "waivers_after", "waivers_limit"),
+		AllowedArgs: mcpAllowed("card", "revision", "after", "limit", "waivers_after", "waivers_limit"),
 	},
 	{
 		Name:            "artel_run_checks",
-		Description:     "Coordinator only: queue trusted isolated acceptance checks for the verified local revision and card versions.",
+		Description:     "Coordinator only: queue trusted isolated acceptance checks for the verified local revision (pass card for per-task checks in task_result_v1; omit revision for deliverable_kind=artifact cards; omit card_versions when card is set).",
 		Method:          http.MethodPost,
 		PathSuffix:      "/checks/run",
 		CoordinatorOnly: true,
 		LongTimeout:     true,
 		Schema: mcpSchema(map[string]any{
-			"revision":        mcpStrProp("Full verified local commit SHA"),
-			"card_versions":   mcpStrArrayProp("Required for multi-card requests (optional for a single card): every card as CARD_UUID@VERSION"),
-			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
-		}, "revision"),
-		AllowedArgs: mcpAllowed("revision", "card_versions", "idempotency_key"),
+			"card":                    mcpStrProp("Optional canonical card UUID for per-task checks in task_result_v1"),
+			"revision":                mcpStrProp("Full verified local commit SHA (required for request-level and Git card checks; omit for artifact cards)"),
+			"expected_result_version": mcpIntProp("Optional positive CardResult version CAS pin when card is provided"),
+			"card_versions":           mcpStrArrayProp("Request-level only (omit when card is provided): every card as CARD_UUID@VERSION for multi-card requests"),
+			"idempotency_key":         mcpStrProp("Optional canonical UUID idempotency key"),
+		}),
+		AllowedArgs: mcpAllowed("card", "revision", "expected_result_version", "card_versions", "idempotency_key"),
 	},
 	{
 		Name:            "artel_tech_ops",
@@ -1651,12 +1757,12 @@ var mcpToolCatalog = []mcpToolSpec{
 		CoordinatorOnly: true,
 		LongTimeout:     true,
 		Schema: mcpSchema(map[string]any{
-			"revision":        mcpStrProp("Full verified local commit SHA"),
+			"revision":        mcpStrProp("Full verified local commit SHA (required for legacy/review_flow_v1; optional for multi-branch or artifact task_result_v1)"),
 			"verification":    mcpStrProp("Verification summary"),
 			"summary":         mcpStrProp("Concise final summary in the owner's language"),
 			"card_versions":   mcpStrArrayProp("Optional integrated card versions as CARD_UUID@VERSION"),
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
-		}, "revision", "verification", "summary"),
+		}, "verification", "summary"),
 		AllowedArgs: mcpAllowed("revision", "verification", "summary", "card_versions", "idempotency_key"),
 	},
 }

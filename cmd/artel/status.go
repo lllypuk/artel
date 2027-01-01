@@ -182,6 +182,8 @@ type statusRequestRow struct {
 	shortID         int64
 	projectName     string
 	goal            string
+	protocolVersion string
+	taskProgress    *domain.RequestTaskProgress
 	stages          []string
 	cardCount       int
 	cards           []statusCardRow
@@ -210,6 +212,8 @@ func aggregateStatusRequests(tasks []store.KanbanTaskItem, connSuffix string) []
 				shortID:         t.RequestShortID,
 				projectName:     tui.SanitizeInline(t.ProjectName),
 				goal:            tui.SanitizeInline(t.RequestGoal),
+				protocolVersion: t.ProtocolVersion,
+				taskProgress:    t.RequestTaskProgress,
 				directMode:      t.ExecutionMode == domain.ExecutionModeDirect,
 				responsibleRole: t.ResponsibleRole,
 			})
@@ -244,12 +248,29 @@ func mergeStatusTaskIntoRequestRow(r *statusRequestRow, t store.KanbanTaskItem, 
 }
 
 func mergeStatusTaskReviewAndBlockerState(r *statusRequestRow, t store.KanbanTaskItem) {
+	if t.RequestTaskProgress != nil && r.taskProgress == nil {
+		tp := *t.RequestTaskProgress
+		r.taskProgress = &tp
+	}
 	if t.OpenQuestions > r.openQuestions {
 		r.openQuestions = t.OpenQuestions
 	}
 	if t.PlanApproval != nil && r.planApproval == nil {
 		r.planApproval = t.PlanApproval
 	}
+	if t.RequestBlocked {
+		r.requestBlocked = true
+	}
+	if t.RequestBlocker != nil && r.requestBlocker == nil {
+		r.requestBlocker = t.RequestBlocker
+	}
+	if domain.ProtocolUsesTaskResult(t.ProtocolVersion) {
+		return
+	}
+	mergeStatusLegacyTaskReviewState(r, t)
+}
+
+func mergeStatusLegacyTaskReviewState(r *statusRequestRow, t store.KanbanTaskItem) {
 	if t.ActiveReview != nil && r.activeReview == nil {
 		ar := *t.ActiveReview
 		r.activeReview = &ar
@@ -262,12 +283,7 @@ func mergeStatusTaskReviewAndBlockerState(r *statusRequestRow, t store.KanbanTas
 		rb := *t.ReviewBudget
 		r.reviewBudget = &rb
 	}
-	if t.RequestBlocked {
-		r.requestBlocked = true
-	}
-	if t.RequestBlocker != nil && r.requestBlocker == nil {
-		r.requestBlocker = t.RequestBlocker
-	} else if t.Blocked != nil && r.requestBlocker == nil {
+	if t.Blocked != nil && r.requestBlocker == nil {
 		r.requestBlocker = t.Blocked
 	}
 	if isStoppedTechOp(t.ActiveTechOp) && r.blockedTechOp == nil {
@@ -338,6 +354,11 @@ func formatStatusCardStopHint(t store.KanbanTaskItem, connSuffix string) string 
 		return fmt.Sprintf("остановка: %s (%s%s) · диагностика: artelctl requests tech-ops list --request %s%s",
 			formatTechOpKindRU(t.ActiveTechOp.Kind), t.ActiveTechOp.Status, codePart, t.RequestID, connSuffix)
 	}
+	if domain.ProtocolUsesTaskResult(t.ProtocolVersion) && t.CardID != nil && *t.CardID != "" {
+		if hint := formatTaskResultCardStopHint(t, *t.CardID, connSuffix); hint != "" {
+			return hint
+		}
+	}
 	if t.Blocked == nil {
 		return ""
 	}
@@ -346,6 +367,52 @@ func formatStatusCardStopHint(t store.KanbanTaskItem, connSuffix string) string 
 			tui.SanitizeInline(t.Blocked.BlockerKind), t.CardShortID, connSuffix)
 	}
 	return ""
+}
+
+func formatTaskResultCardStopHint(t store.KanbanTaskItem, cardID, connSuffix string) string {
+	if t.ReviewBudget != nil && (t.ReviewBudget.Exhausted || t.ReviewBudget.PauseMode != "") {
+		rb := t.ReviewBudget
+		state := "лимит исчерпан"
+		switch rb.PauseMode {
+		case domain.ReviewPauseModePaused:
+			state = "на паузе"
+		case domain.ReviewPauseModeLocalRework:
+			state = "локальная доработка"
+		}
+		return fmt.Sprintf("ревью задачи %d/%d · %s · осталось грантов: %d · бюджет: artelctl requests review-budget --request %s --card %s%s",
+			rb.ConsumedRounds, rb.EffectiveMaxRounds, state, rb.OwnerGrantsRemaining, t.RequestID, cardID, connSuffix)
+	}
+	if t.Blocked != nil && t.Blocked.BlockSource == domain.RequestBlockSourceReview {
+		return fmt.Sprintf("остановка: ревью задачи (%s) · диагностика: artelctl requests reviews --request %s --card %s%s",
+			tui.SanitizeInline(t.Blocked.BlockerKind), t.RequestID, cardID, connSuffix)
+	}
+	if t.CardResultState != nil && t.CardResultState.AcceptanceState == domain.CardAcceptanceStateAccepted &&
+		t.CardResultState.DeliveryTarget == domain.DeliveryTargetMR &&
+		t.CardResultState.PublicationState != domain.CardPublicationStatePublished {
+		return fmt.Sprintf("принято локально (v%d) · публикация MR: %s",
+			t.CardResultState.AcceptedResultVersion, tui.SanitizeInline(t.CardResultState.PublicationState))
+	}
+	if t.WaitReason == "card_dependency" {
+		if waiting := formatUnsatisfiedCardDependencies(t.CardDependencies); waiting != "" {
+			return "ждёт зависимость: " + waiting
+		}
+	}
+	return ""
+}
+
+func formatUnsatisfiedCardDependencies(deps []store.KanbanCardDependency) string {
+	var waiting []string
+	for _, dep := range deps {
+		if dep.Satisfied {
+			continue
+		}
+		if dep.CardShortID > 0 {
+			waiting = append(waiting, fmt.Sprintf("#%d", dep.CardShortID))
+		} else {
+			waiting = append(waiting, tui.ShortID(dep.CardID))
+		}
+	}
+	return strings.Join(waiting, ", ")
 }
 
 func formatStatusRequestStopHints(r statusRequestRow, connSuffix string) []string {
@@ -511,7 +578,9 @@ func printStatusTextWithConn(out io.Writer, report store.KanbanTasksReport, scop
 			num = fmt.Sprintf("#%d", r.shortID)
 		}
 		stage := strings.Join(r.stages, "/")
-		if r.cardCount > 1 {
+		if r.taskProgress != nil && r.taskProgress.Total > 0 {
+			stage = fmt.Sprintf("%s (%d/%d)", stage, r.taskProgress.Completed, r.taskProgress.Total)
+		} else if r.cardCount > 1 {
 			stage = fmt.Sprintf("%s (%dк)", stage, r.cardCount)
 		}
 		goal := tui.Truncate(r.goal, 72)

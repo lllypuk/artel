@@ -962,33 +962,214 @@ func resolveACPBlockSourceTx(ctx context.Context, tx *sql.Tx, requestID, partici
 	return "acp:" + participant, "", nil
 }
 
-func materializeLateBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, b domain.NotificationBinding, now string) error {
+func resolveActiveCardReviewBlockCandidatesTx(ctx context.Context, tx *sql.Tx, requestID string) ([]notificationCandidate, map[string]bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "card_reviews")
+	if err != nil || !hasTbl {
+		return nil, nil, err
+	}
+	hasEv, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !hasEv {
+		return nil, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT cr.card_id, cr.id, cr.state
+ FROM card_reviews cr
+ WHERE cr.request_id=?
+   AND cr.round=(SELECT MAX(cr2.round) FROM card_reviews cr2 WHERE cr2.card_id=cr.card_id)
+ ORDER BY cr.card_id ASC`, requestID)
+	if err != nil {
+		return nil, nil, err
+	}
+	type latestCardRev struct {
+		cardID, reviewID, state string
+	}
+	var latest []latestCardRev
+	for rows.Next() {
+		var item latestCardRev
+		if err := rows.Scan(&item.cardID, &item.reviewID, &item.state); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		if domain.ValidRequestBlockReviewState(item.state) {
+			latest = append(latest, item)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	var cands []notificationCandidate
+	covered := make(map[string]bool)
+	for _, item := range latest {
+		var evID, evPart, evState string
+		err := tx.QueryRowContext(ctx,
+			`SELECT event_id, coalesce(json_extract(record,'$.participant'),''), coalesce(json_extract(record,'$.review_state'),'')
+ FROM request_events
+ WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.block_source')='review' AND json_extract(record,'$.review_id')=?
+ ORDER BY seq DESC LIMIT 1`,
+			requestID, item.reviewID).Scan(&evID, &evPart, &evState)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		found, active, err := cardReviewBlockSourceActiveByReviewIDTx(ctx, tx, requestID, evPart, item.reviewID, evID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !found || !active {
+			continue
+		}
+		if evState == "" {
+			evState = item.state
+		}
+		cands = append(cands, notificationCandidate{
+			Kind:        domain.NotificationKindWorkBlocked,
+			SourceID:    domain.CardReviewSourceID(item.cardID, item.reviewID),
+			BlockSource: domain.RequestBlockSourceReview,
+			Participant: evPart,
+			ReviewID:    item.reviewID,
+			ReviewState: evState,
+			EventID:     evID,
+		})
+		if evPart != "" {
+			covered[evPart] = true
+		}
+	}
+	return cands, covered, nil
+}
+
+func resolveActiveCardAcceptanceBlockCandidatesTx(ctx context.Context, tx *sql.Tx, requestID string, blockedList []string) ([]notificationCandidate, map[string]bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "card_acceptance_runs")
+	if err != nil || !hasTbl {
+		return nil, nil, err
+	}
+	hasEv, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !hasEv {
+		return nil, nil, err
+	}
+	var cands []notificationCandidate
+	covered := make(map[string]bool)
+	for _, participant := range blockedList {
+		if participant == "" || participant == domain.Coordinator {
+			continue
+		}
+		var evID, blockSrc, cardID, checkRunID, checkState string
+		err := tx.QueryRowContext(ctx,
+			`SELECT event_id,
+ coalesce(json_extract(record,'$.block_source'),''),
+ coalesce(json_extract(record,'$.card_id'),''),
+ coalesce(json_extract(record,'$.check_run_id'),''),
+ coalesce(json_extract(record,'$.check_state'),'')
+ FROM request_events
+ WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=?
+ ORDER BY seq DESC LIMIT 1`,
+			requestID, participant).Scan(&evID, &blockSrc, &cardID, &checkRunID, &checkState)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if blockSrc != domain.RequestBlockSourceAcceptanceCheck || cardID != participant || checkRunID == "" || checkState == "" {
+			continue
+		}
+		sourceID := cardAcceptanceSourceID(cardID, checkRunID, checkState)
+		cand := notificationCandidate{
+			Kind:        domain.NotificationKindWorkBlocked,
+			SourceID:    sourceID,
+			BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+			Participant: participant,
+			EventID:     evID,
+		}
+		active, err := cardAcceptanceNotificationSourceActiveTx(ctx, tx, domain.RequestNotification{
+			RequestID:   requestID,
+			Kind:        cand.Kind,
+			SourceID:    cand.SourceID,
+			BlockSource: cand.BlockSource,
+			Participant: cand.Participant,
+			EventID:     cand.EventID,
+		}, cardID, checkRunID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !active {
+			continue
+		}
+		cands = append(cands, cand)
+		covered[participant] = true
+	}
+	return cands, covered, nil
+}
+
+func resolveAllActiveBlockCandidatesTx(ctx context.Context, tx *sql.Tx, requestID string) (reviewCands, acceptanceCands []notificationCandidate, uncoveredBlocked []string, err error) {
 	blockedList, blockedSet, err := loadBlockedParticipantsTx(ctx, tx, requestID)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
+	covered := make(map[string]bool)
 	rvCand, rvActive, reviewCoveredPart, err := resolveActiveReviewBlockCandidateTx(ctx, tx, requestID, blockedSet)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if rvActive {
+		reviewCands = append(reviewCands, rvCand)
+	}
+	if reviewCoveredPart != "" {
+		covered[reviewCoveredPart] = true
+	}
+	cardRvCands, cardRvCovered, err := resolveActiveCardReviewBlockCandidatesTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	reviewCands = append(reviewCands, cardRvCands...)
+	for p := range cardRvCovered {
+		covered[p] = true
+	}
+	acCand, acActive, acceptanceCoveredPart, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if acActive {
+		acceptanceCands = append(acceptanceCands, acCand)
+	}
+	if acceptanceCoveredPart != "" {
+		covered[acceptanceCoveredPart] = true
+	}
+	cardAcCands, cardAcCovered, err := resolveActiveCardAcceptanceBlockCandidatesTx(ctx, tx, requestID, blockedList)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	acceptanceCands = append(acceptanceCands, cardAcCands...)
+	for p := range cardAcCovered {
+		covered[p] = true
+	}
+	for _, participant := range blockedList {
+		if !covered[participant] {
+			uncoveredBlocked = append(uncoveredBlocked, participant)
+		}
+	}
+	return reviewCands, acceptanceCands, uncoveredBlocked, nil
+}
+
+func materializeLateBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, b domain.NotificationBinding, now string) error {
+	reviewCands, acceptanceCands, uncoveredBlocked, err := resolveAllActiveBlockCandidatesTx(ctx, tx, requestID)
 	if err != nil {
 		return err
 	}
-	if rvActive {
+	for _, rvCand := range reviewCands {
 		if err := insertNotificationIfAbsentTx(ctx, tx, b, rvCand, now); err != nil {
 			return err
 		}
 	}
-	acCand, acActive, acceptanceCoveredPart, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
-	if err != nil {
-		return err
-	}
-	if acActive {
+	for _, acCand := range acceptanceCands {
 		if err := insertNotificationIfAbsentTx(ctx, tx, b, acCand, now); err != nil {
 			return err
 		}
 	}
-	for _, participant := range blockedList {
-		if participant == reviewCoveredPart || participant == acceptanceCoveredPart {
-			continue
-		}
+	for _, participant := range uncoveredBlocked {
 		sourceID, evID, err := resolveACPBlockSourceTx(ctx, tx, requestID, participant)
 		if err != nil {
 			return err
@@ -1152,6 +1333,11 @@ func workBlockNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n doma
 			n.RequestID, n.Participant).Scan(&active)
 		return active, err
 	case domain.RequestBlockSourceReview:
+		if found, active, err := cardReviewBlockSourceActiveByReviewIDTx(ctx, tx, n.RequestID, n.Participant, n.ReviewID, n.EventID); err != nil {
+			return false, err
+		} else if found {
+			return active, nil
+		}
 		hasReviews, err := hasTable(ctx, tx, "request_reviews")
 		if err != nil || !hasReviews {
 			return false, err

@@ -121,7 +121,7 @@ func writeParallelFixtureScript(t *testing.T) string {
 func mustMutateReq(t *testing.T, s *store.Store, projectID, goal string) store.Result {
 	t.Helper()
 	res, err := s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: projectID, Goal: goal,
+		ProjectID: projectID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

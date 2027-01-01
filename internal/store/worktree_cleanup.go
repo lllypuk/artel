@@ -149,8 +149,11 @@ func requestHasActiveExecutionForCleanupTx(ctx context.Context, tx *sql.Tx, requ
 	}{
 		{"acp_assignments", "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))"},
 		{"request_reviews", "SELECT EXISTS(SELECT 1 FROM request_reviews WHERE request_id=? AND state IN ('pending','running'))"},
+		{"card_reviews", "SELECT EXISTS(SELECT 1 FROM card_reviews WHERE request_id=? AND state IN ('pending','running'))"},
 		{"request_acceptance_runs", "SELECT EXISTS(SELECT 1 FROM request_acceptance_runs WHERE request_id=? AND state IN ('queued','running'))"},
+		{"card_acceptance_runs", "SELECT EXISTS(SELECT 1 FROM card_acceptance_runs WHERE request_id=? AND state IN ('queued','running') AND superseded_by='')"},
 		{"request_deliveries", "SELECT EXISTS(SELECT 1 FROM request_deliveries WHERE request_id=? AND state IN ('in_progress','unknown'))"},
+		{"card_deliveries", "SELECT EXISTS(SELECT 1 FROM card_deliveries WHERE request_id=? AND state IN ('in_progress','unknown'))"},
 	}
 	for _, q := range queries {
 		exists, err := hasTable(ctx, tx, q.table)

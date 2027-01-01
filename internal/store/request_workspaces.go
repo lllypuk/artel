@@ -18,6 +18,7 @@ const (
 	RequestWorkspaceCleaning     = "cleaning"
 	RequestWorkspaceCleaned      = "cleaned"
 	RequestWorkspaceBranchPrefix = "artel/request/"
+	CardWorkspaceBranchPrefix    = "artel/task/"
 )
 
 // RequestWorkspaceIdentity records the durable filesystem and Git admin
@@ -35,6 +36,7 @@ type RequestWorkspaceIdentity struct {
 // binding for one autonomous work request.
 type RequestWorkspace struct {
 	RequestID             string                   `json:"request_id"`
+	CardID                string                   `json:"card_id,omitempty"`
 	ProjectRoot           string                   `json:"project_root"`
 	RepoCommonDir         string                   `json:"repo_common_dir"`
 	BaseRevision          string                   `json:"base_revision"`
@@ -48,6 +50,28 @@ type RequestWorkspace struct {
 	CleanedTargetRevision string                   `json:"cleaned_target_revision,omitempty"`
 	CleanupKey            string                   `json:"-"`
 	Identity              RequestWorkspaceIdentity `json:"-"`
+}
+
+// IsCardWorkspace reports whether w binds an isolated per-task card worktree.
+func (w RequestWorkspace) IsCardWorkspace() bool {
+	return w.CardID != ""
+}
+
+// ExpectedBranch returns the canonical local Git branch name for w.
+func (w RequestWorkspace) ExpectedBranch() string {
+	if w.CardID != "" {
+		return CardWorkspaceBranchPrefix + w.CardID
+	}
+	return RequestWorkspaceBranchPrefix + w.RequestID
+}
+
+// ExpectedWorktreeDirName returns the canonical leaf directory name under
+// <dataDir>.worktrees for w.
+func (w RequestWorkspace) ExpectedWorktreeDirName() string {
+	if w.CardID != "" {
+		return "task-" + w.CardID
+	}
+	return w.RequestID
 }
 
 func migrateRequestWorkspaces(ctx context.Context, tx *sql.Tx, version int) error {

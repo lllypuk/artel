@@ -58,7 +58,7 @@ func TestAcceptanceChecksOpenAPIContractAndStrictSpecValidation(t *testing.T) {
 
 	// 2. Criteria-bearing POST /acp/v1/requests receipt validates against OpenAPI WorkRequestReceipt!
 	reqBody := request(t, h, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+proj.ID+`","goal":"form with checks","acceptance_checks":[{"id":"br_form","kind":"browser","source":"trusted_verifier","profile":"br1"}]}`,
+		`{"project_id":"`+proj.ID+`","goal":"form with checks","protocol_version":"review_flow_v1","acceptance_checks":[{"id":"br_form","kind":"browser","source":"trusted_verifier","profile":"br1"}]}`,
 		uuid.NewV4().String(), http.StatusOK)
 	var req domain.Request
 	if err := json.Unmarshal(reqBody, &req); err != nil {

@@ -510,6 +510,9 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
 
     def cli(self, command, *args):
         # A fresh process exits after every call, including request creation.
+        # Legacy review_flow_v1 E2E suite pins protocol explicitly after task_result_v1 became default.
+        if command == "create" and "--protocol" not in args and "--execution-mode" not in args:
+            args = (*args, "--protocol", "review_flow_v1")
         return json.loads(subprocess.check_output([BIN / "artelctl", "requests", command, "--endpoint", self.endpoint,
                                                    "--token-file", self.token, *args], env=self.env, timeout=15))
 

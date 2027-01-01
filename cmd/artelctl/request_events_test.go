@@ -168,7 +168,7 @@ func TestRequestsEventsAndWatchCLI(t *testing.T) {
 	h.callCLI(2, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--agent-file", "/tmp/does-not-matter")
 
 	var req1, req2 domain.Request
-	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Primary")), &req1); err != nil {
+	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "Primary")), &req1); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Noise")), &req2); err != nil {
@@ -440,10 +440,10 @@ func TestRequestsWatchUntilAttentionCLI(t *testing.T) {
 	}
 
 	var req1, req2 domain.Request
-	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Primary attention")), &req1); err != nil {
+	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "Primary attention")), &req1); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Foreign request")), &req2); err != nil {
+	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "Foreign request")), &req2); err != nil {
 		t.Fatal(err)
 	}
 

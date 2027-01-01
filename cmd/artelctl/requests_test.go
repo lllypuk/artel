@@ -124,7 +124,7 @@ func TestRequestsCLIThroughDaemon(t *testing.T) {
 	baseSHA := initCLIGitRepo(t, h.project.RootPath)
 
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
-	created, _ := h.call(t, 0, "requests", "create", "--project", h.project.ID, "--goal", "Local change")
+	created, _ := h.call(t, 0, "requests", "create", "--project", h.project.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "Local change")
 	var r domain.Request
 	if err := json.Unmarshal([]byte(created), &r); err != nil || r.Goal != "Local change" || r.Workspace != nil {
 		t.Fatal(created)
@@ -267,7 +267,7 @@ func TestRequestsCLIReviewCommands(t *testing.T) {
 	h := newCLIReviewHarness(t)
 
 	var req domain.Request
-	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI review flow")), &req); err != nil || !req.ReviewRequired {
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "CLI review flow")), &req); err != nil || !req.ReviewRequired {
 		t.Fatalf("expected review_required=true on create: %+v (%v)", req, err)
 	}
 	coordFile := filepath.Join(h.priv, "coordinator.grant")
@@ -480,7 +480,7 @@ func TestRequestsCLIPlanningConsultationCommands(t *testing.T) {
 	h := newCLIReviewHarness(t)
 
 	var req domain.Request
-	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI consultation flow")), &req); err != nil {
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "CLI consultation flow")), &req); err != nil {
 		t.Fatal(err)
 	}
 	coordFile := filepath.Join(h.priv, "coord-consult.grant")
@@ -634,7 +634,7 @@ func (e *requestCLIEnv) createProject(name string) domain.Project {
 
 func (e *requestCLIEnv) createRequest(projectID, goal string) domain.Request {
 	e.t.Helper()
-	raw, _ := e.runOwner(0, "create", "--project", projectID, "--goal", goal)
+	raw, _ := e.runOwner(0, "create", "--project", projectID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", goal)
 	var r domain.Request
 	if err := json.Unmarshal([]byte(raw), &r); err != nil {
 		e.t.Fatal(err)
@@ -1108,7 +1108,7 @@ func TestRequestsCLIDeveloperCardTextReportsDependencyReadiness(t *testing.T) {
 	}
 
 	var req domain.Request
-	if err := json.Unmarshal([]byte(callCLI(0, "create", "--project", proj.ID, "--goal", "CLI dep readiness", "--endpoint", endpoint, "--token-file", tokenPath)), &req); err != nil {
+	if err := json.Unmarshal([]byte(callCLI(0, "create", "--project", proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "CLI dep readiness", "--endpoint", endpoint, "--token-file", tokenPath)), &req); err != nil {
 		t.Fatal(err)
 	}
 	coordPath := filepath.Join(priv, "coord.grant")
@@ -1197,7 +1197,7 @@ func setupCLISubmitCandidateGrant(t *testing.T) (endpoint, devPath, cardID strin
 	mustDecodeJSONBytes(t, projRes.Body, &proj)
 
 	reqRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID, Goal: "CLI submit candidate",
+		ProjectID: proj.ID, Goal: "CLI submit candidate", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

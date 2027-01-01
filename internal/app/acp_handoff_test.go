@@ -78,7 +78,7 @@ func setupHandoffWorker(t *testing.T, scenario, cli string) handoffWorkerFixture
 	}
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "Handoff recovery " + scenario})
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "Handoff recovery " + scenario, ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}

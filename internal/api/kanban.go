@@ -23,6 +23,9 @@ func mountKanban(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWork
 	mux.HandleFunc("GET /v1/kanban/requests/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanRequestFiles(w, r, workspaces)
 	})
+	mux.HandleFunc("GET /v1/requests/{request}/cards/{card}/diff", func(w http.ResponseWriter, r *http.Request) {
+		handleCardDiffPatch(w, r, workspaces)
+	})
 	mux.HandleFunc("GET /v1/requests/{seg1}/{seg2}", func(w http.ResponseWriter, r *http.Request) {
 		seg1 := r.PathValue("seg1")
 		seg2 := r.PathValue("seg2")
@@ -198,6 +201,41 @@ func handleRequestDiffPatch(w http.ResponseWriter, r *http.Request, workspaces *
 	defer cancel()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
 	patch, err := workspaces.InspectRequestDiffPatch(ctx, reqID, scope)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	sendKanbanResponse(w, patch)
+}
+
+func handleCardDiffPatch(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces) {
+	params, err := requireKanbanOwnerQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	scope := "task"
+	for name, values := range params {
+		if name != "scope" {
+			publicError(w, domain.Invalid("unknown card diff query parameter"))
+			return
+		}
+		if values[0] != "task" && values[0] != "chain" {
+			publicError(w, domain.Invalid("scope must be task or chain"))
+			return
+		}
+		scope = values[0]
+	}
+	reqID := r.PathValue("request")
+	cardID := r.PathValue("card")
+	if !validUUID(reqID) || !validUUID(cardID) {
+		publicError(w, domain.Invalid("canonical request and card UUIDs required"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	patch, err := workspaces.InspectCardDiffPatch(ctx, reqID, cardID, scope)
 	if err != nil {
 		publicError(w, err)
 		return

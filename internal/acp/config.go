@@ -237,6 +237,7 @@ func ArtelMCPToolsForParticipantWithMode(participant, executionMode string) []st
 		"artel_show",
 		"artel_cards",
 		"artel_card",
+		"artel_card_results",
 		"artel_transitions",
 		"artel_move",
 		"artel_submit_candidate",

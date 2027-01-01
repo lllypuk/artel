@@ -461,8 +461,9 @@ func setupRestartTestEnv(t *testing.T) restartTestEnv {
 		Actor:  domain.RequestOwner,
 		Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID,
-		Goal:      "verify worker-free restart reconciliation",
+		ProjectID:       proj.ID,
+		Goal:            "verify worker-free restart reconciliation",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		_ = db.Close()
@@ -733,7 +734,7 @@ func seedPendingReviewRequest(t *testing.T, db *store.Store, root string) (proje
 	reqRes, err := db.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID, Goal: "reconcile pending reviews",
+		ProjectID: proj.ID, Goal: "reconcile pending reviews", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

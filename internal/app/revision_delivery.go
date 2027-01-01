@@ -55,6 +55,9 @@ type DeliveryTargetRequest struct {
 	AttemptID        string
 	ProjectID        string
 	RequestID        string
+	CardID           string
+	ResultVersion    int64
+	TargetBranch     string
 	Action           domain.DeliveryAction
 	BaseRevision     string
 	VerifiedRevision string

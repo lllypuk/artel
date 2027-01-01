@@ -244,7 +244,7 @@ func TestDeliveryPolicyCLISetupDiagnosticsAndReconciliation(t *testing.T) {
 		t.Fatalf("readiness must stay truthful about local-only delivery: %+v", readinessRep.DeliveryBoundary)
 	}
 
-	req := mustCLIJSON[domain.Request](t, 0, "requests", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--project", proj.ID, "--goal", "Push and release via goal text")
+	req := mustCLIJSON[domain.Request](t, 0, "requests", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--project", proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "Push and release via goal text")
 	assertCLIAgentRejected(t, f, proj.ID, req.ID)
 
 	if code, _, _ := runCLI("requests", "delivery-policy", "set", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--request", req.ID, "--expected-version", "0", "--release=true"); code != 1 {

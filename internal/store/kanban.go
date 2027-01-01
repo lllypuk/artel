@@ -85,49 +85,51 @@ type KanbanBlocker struct {
 
 // KanbanTaskItem is one Kanban task row on GET /v1/kanban/tasks (either a card or a cardless request).
 type KanbanTaskItem struct {
-	ID               string                            `json:"id"`
-	Kind             string                            `json:"kind"`
-	ProjectID        string                            `json:"project_id"`
-	ProjectName      string                            `json:"project_name"`
-	RequestID        string                            `json:"request_id"`
-	RequestShortID   int64                             `json:"request_short_id,omitempty"`
-	RequestGoal      string                            `json:"request_goal"`
-	RequestState     string                            `json:"request_state"`
-	ProtocolVersion  string                            `json:"protocol_version,omitempty"`
-	ExecutionMode    string                            `json:"execution_mode,omitempty"`
-	UnknownProtocol  bool                              `json:"unknown_protocol,omitempty"`
-	CardID           *string                           `json:"card_id"`
-	CardShortID      int64                             `json:"card_short_id,omitempty"`
-	CardTitle        *string                           `json:"card_title"`
-	CardStage        *string                           `json:"card_stage"`
-	CardVersion      int64                             `json:"card_version"`
-	CardReviewStatus string                            `json:"card_review_status,omitempty"`
-	CardReviewRound  int                               `json:"card_review_round,omitempty"`
-	CardRevision     string                            `json:"card_revision,omitempty"`
-	ResponsibleRole  string                            `json:"responsible_role,omitempty"`
-	ResponsibleActor string                            `json:"responsible_actor,omitempty"`
-	Title            string                            `json:"title"`
-	BoardStage       string                            `json:"board_stage"`
-	StageDetail      string                            `json:"stage_detail"`
-	ClosedExternal   bool                              `json:"closed_external"`
-	DeliveryStage    string                            `json:"delivery_stage,omitempty"`
-	UnknownStage     bool                              `json:"unknown_stage"`
-	InConsultation   bool                              `json:"in_consultation"`
-	WaitReason       string                            `json:"wait_reason,omitempty"`
-	CardDependencies []KanbanCardDependency            `json:"card_dependencies"`
-	Running          *OverviewRunning                  `json:"running"`
-	RequestRunning   *OverviewRunning                  `json:"request_running,omitempty"`
-	Queued           *KanbanQueued                     `json:"queued"`
-	Blocked          *KanbanBlocker                    `json:"blocked"`
-	RequestBlocked   bool                              `json:"request_blocked"`
-	RequestBlocker   *KanbanBlocker                    `json:"request_blocker,omitempty"`
-	ActiveReview     *OverviewReview                   `json:"active_review"`
-	LatestReview     *OverviewReview                   `json:"latest_review"`
-	ReviewBudget     *domain.KanbanReviewBudgetSummary `json:"review_budget,omitempty"`
-	ActiveTechOp     *domain.KanbanTechOpSummary       `json:"active_tech_op,omitempty"`
-	OpenQuestions    int                               `json:"open_questions"`
-	PlanApproval     *domain.RequestPlanApproval       `json:"plan_approval,omitempty"`
-	CreatedAt        string                            `json:"created_at"`
+	ID                  string                            `json:"id"`
+	Kind                string                            `json:"kind"`
+	ProjectID           string                            `json:"project_id"`
+	ProjectName         string                            `json:"project_name"`
+	RequestID           string                            `json:"request_id"`
+	RequestShortID      int64                             `json:"request_short_id,omitempty"`
+	RequestGoal         string                            `json:"request_goal"`
+	RequestState        string                            `json:"request_state"`
+	ProtocolVersion     string                            `json:"protocol_version,omitempty"`
+	ExecutionMode       string                            `json:"execution_mode,omitempty"`
+	UnknownProtocol     bool                              `json:"unknown_protocol,omitempty"`
+	CardID              *string                           `json:"card_id"`
+	CardShortID         int64                             `json:"card_short_id,omitempty"`
+	CardTitle           *string                           `json:"card_title"`
+	CardStage           *string                           `json:"card_stage"`
+	CardVersion         int64                             `json:"card_version"`
+	CardReviewStatus    string                            `json:"card_review_status,omitempty"`
+	CardReviewRound     int                               `json:"card_review_round,omitempty"`
+	CardRevision        string                            `json:"card_revision,omitempty"`
+	ResponsibleRole     string                            `json:"responsible_role,omitempty"`
+	ResponsibleActor    string                            `json:"responsible_actor,omitempty"`
+	Title               string                            `json:"title"`
+	BoardStage          string                            `json:"board_stage"`
+	StageDetail         string                            `json:"stage_detail"`
+	ClosedExternal      bool                              `json:"closed_external"`
+	DeliveryStage       string                            `json:"delivery_stage,omitempty"`
+	UnknownStage        bool                              `json:"unknown_stage"`
+	InConsultation      bool                              `json:"in_consultation"`
+	WaitReason          string                            `json:"wait_reason,omitempty"`
+	CardDependencies    []KanbanCardDependency            `json:"card_dependencies"`
+	Running             *OverviewRunning                  `json:"running"`
+	RequestRunning      *OverviewRunning                  `json:"request_running,omitempty"`
+	Queued              *KanbanQueued                     `json:"queued"`
+	Blocked             *KanbanBlocker                    `json:"blocked"`
+	RequestBlocked      bool                              `json:"request_blocked"`
+	RequestBlocker      *KanbanBlocker                    `json:"request_blocker,omitempty"`
+	ActiveReview        *OverviewReview                   `json:"active_review"`
+	LatestReview        *OverviewReview                   `json:"latest_review"`
+	ReviewBudget        *domain.KanbanReviewBudgetSummary `json:"review_budget,omitempty"`
+	ActiveTechOp        *domain.KanbanTechOpSummary       `json:"active_tech_op,omitempty"`
+	CardResultState     *domain.CardResultState           `json:"card_result_state,omitempty"`
+	RequestTaskProgress *domain.RequestTaskProgress       `json:"request_task_progress,omitempty"`
+	OpenQuestions       int                               `json:"open_questions"`
+	PlanApproval        *domain.RequestPlanApproval       `json:"plan_approval,omitempty"`
+	CreatedAt           string                            `json:"created_at"`
 }
 
 // DisplayShortID returns the card's unique monotonic short_id when present,
@@ -164,18 +166,24 @@ type kanbanPickedTask struct {
 }
 
 type kanbanReqEnrich struct {
-	cards        map[string]map[string]ovCardInfo
-	assigns      map[string][]ovAssignment
-	turns        map[string][]ovTurn
-	activeRev    map[string]*OverviewReview
-	latestRev    map[string]*OverviewReview
-	reviewBudget map[string]*domain.KanbanReviewBudgetSummary
-	activeChecks map[string]bool
-	accBlock     map[string]*ovAcceptanceBlock
-	openQuestion map[string]int
-	techOps      map[string]kanbanTechOpEntry
-	delivered    map[string]bool
-	frozenMT     map[string]bool
+	cards            map[string]map[string]ovCardInfo
+	assigns          map[string][]ovAssignment
+	turns            map[string][]ovTurn
+	activeRev        map[string]*OverviewReview
+	latestRev        map[string]*OverviewReview
+	reviewBudget     map[string]*domain.KanbanReviewBudgetSummary
+	activeChecks     map[string]bool
+	accBlock         map[string]*ovAcceptanceBlock
+	openQuestion     map[string]int
+	techOps          map[string]kanbanTechOpEntry
+	delivered        map[string]bool
+	frozenMT         map[string]bool
+	cardResultStates map[string]domain.CardResultState
+	cardActiveRev    map[string]*OverviewReview
+	cardLatestRev    map[string]*OverviewReview
+	cardReviewBudget map[string]*domain.KanbanReviewBudgetSummary
+	cardActiveChecks map[string]bool
+	taskProgress     map[string]*domain.RequestTaskProgress
 }
 
 // ValidKanbanTaskCursor reports whether raw is a canonical "<tier>:<req_rowid>:<card_rowid>" cursor.
@@ -557,18 +565,24 @@ func loadKanbanRequestsByIDs(ctx context.Context, tx *sql.Tx, ids []string) (map
 
 func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string, reqsByID map[string]domain.Request, projectMaxRounds map[string]int) (kanbanReqEnrich, error) {
 	e := kanbanReqEnrich{
-		cards:        make(map[string]map[string]ovCardInfo),
-		assigns:      make(map[string][]ovAssignment),
-		turns:        make(map[string][]ovTurn),
-		activeRev:    make(map[string]*OverviewReview),
-		latestRev:    make(map[string]*OverviewReview),
-		reviewBudget: make(map[string]*domain.KanbanReviewBudgetSummary),
-		activeChecks: make(map[string]bool),
-		accBlock:     make(map[string]*ovAcceptanceBlock),
-		openQuestion: make(map[string]int),
-		techOps:      make(map[string]kanbanTechOpEntry),
-		delivered:    make(map[string]bool),
-		frozenMT:     make(map[string]bool),
+		cards:            make(map[string]map[string]ovCardInfo),
+		assigns:          make(map[string][]ovAssignment),
+		turns:            make(map[string][]ovTurn),
+		activeRev:        make(map[string]*OverviewReview),
+		latestRev:        make(map[string]*OverviewReview),
+		reviewBudget:     make(map[string]*domain.KanbanReviewBudgetSummary),
+		activeChecks:     make(map[string]bool),
+		accBlock:         make(map[string]*ovAcceptanceBlock),
+		openQuestion:     make(map[string]int),
+		techOps:          make(map[string]kanbanTechOpEntry),
+		delivered:        make(map[string]bool),
+		frozenMT:         make(map[string]bool),
+		cardResultStates: make(map[string]domain.CardResultState),
+		cardActiveRev:    make(map[string]*OverviewReview),
+		cardLatestRev:    make(map[string]*OverviewReview),
+		cardReviewBudget: make(map[string]*domain.KanbanReviewBudgetSummary),
+		cardActiveChecks: make(map[string]bool),
+		taskProgress:     make(map[string]*domain.RequestTaskProgress),
 	}
 	if len(reqIDs) == 0 {
 		return e, nil
@@ -619,6 +633,9 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string, reqsB
 			return err
 		}
 		if err := loadKanbanReviewBudgetChunkTx(ctx, tx, chunk, reqsByID, projectMaxRounds, e.reviewBudget); err != nil {
+			return err
+		}
+		if err := loadKanbanTaskResultEnrichChunkTx(ctx, tx, chunk, reqsByID, projectMaxRounds, &e); err != nil {
 			return err
 		}
 		return enrichKanbanDeliveryAndTechOpsChunkTx(ctx, tx, chunk, &e)
@@ -809,46 +826,37 @@ func mapKanbanRequestStage(reqState string, activeReview *OverviewReview) (board
 	}
 }
 
-func buildKanbanTaskItem(
-	p kanbanPickedTask,
-	req domain.Request,
-	projectName string,
-	enrich kanbanReqEnrich,
-	asOf time.Time,
-) KanbanTaskItem {
-	cards := enrich.cards[req.ID]
-	assigns := enrich.assigns[req.ID]
-	turns := enrich.turns[req.ID]
-	activeRev := enrich.activeRev[req.ID]
-	latestRev := enrich.latestRev[req.ID]
-	activeChecks := enrich.activeChecks[req.ID]
-	accBlock := enrich.accBlock[req.ID]
-	openQ := enrich.openQuestion[req.ID]
-
-	terminal := domain.IsRequestClosed(req.State)
-	if terminal {
-		activeRev = nil
-		activeChecks = false
-		accBlock = nil
-		openQ = 0
+func resolveKanbanItemReviewEnrichment(p kanbanPickedTask, req domain.Request, enrich kanbanReqEnrich, terminal bool) (
+	activeRev, latestRev *OverviewReview,
+	reviewBudget *domain.KanbanReviewBudgetSummary,
+	activeChecks bool,
+	accBlock *ovAcceptanceBlock,
+	openQ int,
+) {
+	activeRev = enrich.activeRev[req.ID]
+	latestRev = enrich.latestRev[req.ID]
+	reviewBudget = enrich.reviewBudget[req.ID]
+	activeChecks = enrich.activeChecks[req.ID]
+	accBlock = enrich.accBlock[req.ID]
+	openQ = enrich.openQuestion[req.ID]
+	if req.UsesTaskResult() && p.cardID != "" {
+		activeRev = enrich.cardActiveRev[p.cardID]
+		latestRev = enrich.cardLatestRev[p.cardID]
+		reviewBudget = enrich.cardReviewBudget[p.cardID]
+		activeChecks = enrich.cardActiveChecks[p.cardID]
 	}
+	if terminal {
+		return nil, latestRev, reviewBudget, false, nil, 0
+	}
+	return activeRev, latestRev, reviewBudget, activeChecks, accBlock, openQ
+}
 
-	item := KanbanTaskItem{
-		ProjectID:        req.ProjectID,
-		ProjectName:      projectName,
-		RequestID:        req.ID,
-		RequestShortID:   req.ShortID,
-		RequestGoal:      truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
-		RequestState:     req.State,
-		ProtocolVersion:  req.ProtocolVersion,
-		ExecutionMode:    req.ExecutionMode,
-		UnknownProtocol:  !req.HasSupportedProtocol(),
-		CardDependencies: []KanbanCardDependency{},
-		ActiveReview:     activeRev,
-		LatestReview:     latestRev,
-		ReviewBudget:     enrich.reviewBudget[req.ID],
-		OpenQuestions:    openQ,
-		CreatedAt:        req.CreatedAt,
+func attachKanbanTaskCardMetadata(item *KanbanTaskItem, p kanbanPickedTask, req domain.Request, enrich kanbanReqEnrich, cards map[string]ovCardInfo, terminal bool) {
+	if req.UsesTaskResult() && p.cardID != "" {
+		if st, ok := enrich.cardResultStates[p.cardID]; ok {
+			stCopy := st
+			item.CardResultState = &stCopy
+		}
 	}
 	if !terminal && p.cardID != "" {
 		if entry, ok := enrich.techOps[p.cardID]; ok {
@@ -861,11 +869,44 @@ func buildKanbanTaskItem(
 			}
 		}
 	}
-
 	if req.PlanApproval != nil && req.PlanApproval.Required {
 		pa := *req.PlanApproval
 		item.PlanApproval = &pa
 	}
+}
+
+func buildKanbanTaskItem(
+	p kanbanPickedTask,
+	req domain.Request,
+	projectName string,
+	enrich kanbanReqEnrich,
+	asOf time.Time,
+) KanbanTaskItem {
+	cards := enrich.cards[req.ID]
+	assigns := enrich.assigns[req.ID]
+	turns := enrich.turns[req.ID]
+	terminal := domain.IsRequestClosed(req.State)
+	activeRev, latestRev, reviewBudget, activeChecks, accBlock, openQ := resolveKanbanItemReviewEnrichment(p, req, enrich, terminal)
+
+	item := KanbanTaskItem{
+		ProjectID:           req.ProjectID,
+		ProjectName:         projectName,
+		RequestID:           req.ID,
+		RequestShortID:      req.ShortID,
+		RequestGoal:         truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
+		RequestState:        req.State,
+		ProtocolVersion:     req.ProtocolVersion,
+		ExecutionMode:       req.ExecutionMode,
+		UnknownProtocol:     !req.HasSupportedProtocol(),
+		CardDependencies:    []KanbanCardDependency{},
+		ActiveReview:        activeRev,
+		LatestReview:        latestRev,
+		ReviewBudget:        reviewBudget,
+		RequestTaskProgress: enrich.taskProgress[req.ID],
+		OpenQuestions:       openQ,
+		CreatedAt:           req.CreatedAt,
+	}
+	attachKanbanTaskCardMetadata(&item, p, req, enrich, cards, terminal)
 
 	openByClaim := indexOpenTurnsByClaim(turns)
 	var coordAssign *ovAssignment
@@ -876,7 +917,7 @@ func buildKanbanTaskItem(
 	}
 	for i := range assigns {
 		a := assigns[i]
-		if !terminal && a.phase == "blocked" {
+		if !terminal && a.phase == "blocked" && (!req.UsesTaskResult() || a.participant == domain.Coordinator) {
 			item.RequestBlocked = true
 			if isKanbanRequestGateParticipant(a.participant, req) {
 				item.RequestBlocker = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, a, turns, cards, latestRev, accBlock, asOf))
@@ -906,7 +947,10 @@ func isKanbanRequestGateParticipant(participant string, req domain.Request) bool
 }
 
 func resolveKanbanDoneDeliveryStage(req domain.Request, latestRev *OverviewReview, confirmedDelivered bool) string {
-	if req.State != "done" || req.Result == nil || req.Result.Revision == "" {
+	if req.State != "done" || req.Result == nil {
+		return ""
+	}
+	if req.Result.Revision == "" && !req.UsesTaskResult() {
 		return ""
 	}
 	return classifyKanbanDoneDeliveryStage(req, latestRev, confirmedDelivered)
@@ -952,14 +996,18 @@ func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []s
 		return out, nil
 	}
 	rawInSQL, rawArgs := sqlInClause(reqIDs)
-	// Restrict to done requests with a recorded result revision so pages of open
-	// requests skip flow_units completely.
+	// Restrict to done requests with a recorded result revision (or task_result_v1
+	// done requests whose confirmed delivery matches an accepted card/target revision)
+	// so pages of open requests skip flow_units completely.
 	// #nosec G202 -- rawInSQL consists strictly of parameter placeholders.
 	doneRows, err := tx.QueryContext(ctx,
 		`SELECT id FROM work_requests
 		 WHERE id IN `+rawInSQL+`
 		   AND coalesce(json_extract(record,'$.state'),'') = 'done'
-		   AND coalesce(json_extract(record,'$.result.revision'),'') != ''`, rawArgs...)
+		   AND (
+		     coalesce(json_extract(record,'$.result.revision'),'') != ''
+		     OR (coalesce(json_extract(record,'$.protocol_version'),'') = 'task_result_v1' AND json_extract(record,'$.result') IS NOT NULL)
+		   )`, rawArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -985,23 +1033,39 @@ func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []s
 		return nil, err
 	} else if hasFlow {
 		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-		rows, err := tx.QueryContext(ctx, `SELECT r.id FROM work_requests r
+		rows, err := tx.QueryContext(ctx, `SELECT r.id, r.record, fu.delivered_revision, coalesce(fu.delivered_target_revision,'')
+			FROM work_requests r
 			JOIN flow_units fu ON fu.current_request_id = r.id
 			WHERE r.id IN `+inSQL+`
 			  AND fu.outcome = 'delivered'
 			  AND fu.delivery_source = 'owner_confirm_done'
-			  AND fu.delivered_revision != ''
-			  AND fu.delivered_revision = coalesce(json_extract(r.record,'$.result.revision'),'')`, args...)
+			  AND fu.delivered_revision != ''`, args...)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var id, delivRev, delivTargetRev string
+			var rawRec []byte
+			if err := rows.Scan(&id, &rawRec, &delivRev, &delivTargetRev); err != nil {
 				return nil, err
 			}
-			out[id] = true
+			var req domain.Request
+			if err := json.Unmarshal(rawRec, &req); err != nil || req.Result == nil {
+				continue
+			}
+			if req.Result.Revision != "" {
+				if req.Result.Revision == delivRev {
+					out[id] = true
+				}
+				continue
+			}
+			if req.UsesTaskResult() && matchesTaskResultFlowRevision(req.Result.Cards, validatedConfirmFlow{
+				revision:       delivRev,
+				targetRevision: delivTargetRev,
+			}) {
+				out[id] = true
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return nil, err
@@ -1035,7 +1099,7 @@ func buildKanbanCardDependencies(req domain.Request, dependsOn []string, cards m
 			case req.UsesReviewFlow() && req.State == "done":
 				dep.Satisfied = dc.state == "done"
 			case req.UsesReviewFlow():
-				dep.Satisfied = cardAcceptanceValid(depID, domainCards, memo, visiting)
+				dep.Satisfied = cardAcceptanceValidForProtocol(req.ProtocolVersion, depID, domainCards, memo, visiting)
 			default:
 				dep.Satisfied = dc.state == "done"
 			}
@@ -1151,6 +1215,16 @@ func applyKanbanTechOpAndDirectStage(item *KanbanTaskItem, req domain.Request, a
 		}
 		return
 	}
+	if req.UsesTaskResult() {
+		if item.ActiveReview != nil {
+			item.BoardStage = "review"
+			item.StageDetail = "card_review"
+		} else if activeChecks {
+			item.BoardStage = "testing"
+			item.StageDetail = "card_check"
+		}
+		return
+	}
 	if !req.IsDirectMode() {
 		return
 	}
@@ -1215,6 +1289,12 @@ func populateKanbanCardTask(
 	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, frozenMT, asOf)
 	if !domain.IsRequestClosed(req.State) && c.state != "done" && item.Running == nil && item.Blocked == nil {
 		item.WaitReason = resolveKanbanCardWaitReason(req, c, item.InConsultation, hasUnsatisfiedCardDep, item.Queued)
+		if item.WaitReason == "" && req.UsesTaskResult() && item.CardResultState != nil &&
+			item.CardResultState.AcceptanceState == domain.CardAcceptanceStateAccepted &&
+			item.CardResultState.DeliveryTarget == domain.DeliveryTargetMR &&
+			item.CardResultState.PublicationState != domain.CardPublicationStatePublished {
+			item.WaitReason = item.CardResultState.PublicationState
+		}
 	}
 }
 

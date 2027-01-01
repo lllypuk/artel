@@ -23,7 +23,7 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":           {"POST", "", "project_id goal execution_mode delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
+	"create":           {"POST", "", "project_id protocol_version goal execution_mode delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
 	"list":             {"GET", "", "project_id after limit"},
 	"show":             {"GET", "/{request}", ""},
 	"follow-up":        {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -31,7 +31,7 @@ var requestCommands = map[string]requestCommand{
 	"start":            {"POST", "/{request}/start", ""},
 	"close":            {"POST", "/{request}/close", "revision verification summary card_versions"},
 	"request-review":   {"POST", "/{request}/reviews", "revision verification card_versions retry_of review_scope"},
-	"review-continue":  {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id expected_pause_id review_scope decision_id choice responder_kind"},
+	"review-continue":  {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id expected_pause_id expected_result_version review_scope decision_id choice responder_kind"},
 	"review-pause":     {"POST", "/{request}/reviews/pause", "mode expected_review_id reason expected_block_event_id expected_pause_id decision_id choice responder_kind"},
 	"review-resume":    {"DELETE", "/{request}/reviews/pause", "expected_pause_id"},
 	"review-budget":    {"GET", "/{request}/reviews/budget", ""},
@@ -42,11 +42,12 @@ var requestCommands = map[string]requestCommand{
 	"waive-check":      {"POST", "/{request}/checks/{check}/waive", "criteria_version revision scope reason"},
 	"result":           {"GET", "/{request}/result", ""},
 	"credential":       {"GET", "/{request}/credentials/{participant}", ""},
-	"add-card":         {"POST", "/{request}/cards", "title depends_on consultation"},
+	"add-card":         {"POST", "/{request}/cards", "title depends_on consultation subject expected_result deliverable_kind delivery_target acceptance_criteria verification_method"},
 	"cards":            {"GET", "/{request}/cards", "after limit"},
 	"card":             {"GET", "/{request}/cards/{card}", ""},
+	"card-results":     {"GET", "/{request}/cards/{card}/results", "after limit version"},
 	"approve-card":     {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
-	"move":             {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action"},
+	"move":             {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action evidence artifact_content artifact_media_type"},
 	"submit-candidate": {"POST", "/{request}/cards/{card}/submit-candidate", "expected_version summary"},
 	"switch-executor":  {"POST", "/{request}/switch-executor", "profile version role card_id expected_block_event_id"},
 	"transitions":      {"GET", "/{request}/cards/{card}/transitions", "after limit"},
@@ -57,11 +58,12 @@ var requestCommands = map[string]requestCommand{
 	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|review-continue|review-pause|review-resume|review-budget|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|review-continue|review-pause|review-resume|review-budget|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|card-results|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
 	ids                                                           map[string]*string
+	optionalCard                                                  *string
 	body                                                          map[string]any
 	query                                                         url.Values
 	clearDependsOn                                                bool
@@ -69,10 +71,21 @@ type requestCLI struct {
 	dependsOnSet                                                  bool
 }
 
+func requestCommandSupportsOptionalCard(command string) bool {
+	switch command {
+	case "request-review", "review-continue", "review-pause", "review-resume", "review-budget", "reviews", "review", "checks", "run-checks":
+		return true
+	default:
+		return false
+	}
+}
+
 func requestFieldFlagName(field string) string {
 	switch field {
 	case "project_id":
 		return "project"
+	case "protocol_version":
+		return "protocol"
 	case "execution_mode":
 		return "mode"
 	case "flow_target_branch":
@@ -117,7 +130,55 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 	})
 }
 
+func (c *requestCLI) setTaskSpecPostField(field, value string) error {
+	if field == "deliverable_kind" && value != domain.DeliverableKindGit && value != domain.DeliverableKindArtifact {
+		return errors.New("invalid deliverable-kind (expected git or artifact)")
+	}
+	if field == "delivery_target" && value != domain.DeliveryTargetLocal && value != domain.DeliveryTargetMR {
+		return errors.New("invalid delivery-target (expected local or mr)")
+	}
+	specMap, _ := c.body["spec"].(map[string]any)
+	if specMap == nil {
+		specMap = map[string]any{}
+		c.body["spec"] = specMap
+	}
+	specMap[field] = value
+	return nil
+}
+
+func (c *requestCLI) setEnumPostField(field, value string) (bool, error) {
+	switch field {
+	case "protocol_version":
+		if value != domain.RequestProtocolReviewFlow && value != domain.RequestProtocolTaskResult {
+			return true, errors.New("invalid protocol (expected review_flow_v1 or task_result_v1)")
+		}
+	case "execution_mode":
+		if value == "" || !domain.ValidExecutionMode(value) {
+			return true, errors.New("invalid mode (expected coordinator or direct)")
+		}
+	case "review_action":
+		if !domain.CardReviewAction(value) {
+			return true, errors.New("invalid review-action (expected accept, rework or resubmit)")
+		}
+	case "responder_kind":
+		if !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(value)) {
+			return true, errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
+		}
+	case "mode":
+		if !domain.ValidReviewPauseMode(value) {
+			return true, errors.New("invalid mode (expected local_rework or paused)")
+		}
+	default:
+		return false, nil
+	}
+	c.body[field] = value
+	return true, nil
+}
+
 func (c *requestCLI) setPostFieldValue(field, value string) error {
+	if handled, err := c.setEnumPostField(field, value); handled {
+		return err
+	}
 	switch field {
 	case "options", "depends_on", "card_versions", "notes":
 		if field == "depends_on" {
@@ -125,7 +186,7 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 		}
 		values, _ := c.body[field].([]string)
 		c.body[field] = append(values, value)
-	case "expected_version", "criteria_version":
+	case "expected_version", "criteria_version", "expected_result_version":
 		v, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || v < 1 {
 			return errors.New("positive version required")
@@ -138,26 +199,8 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 		}
 		existing, _ := c.body[field].([]domain.AcceptanceCheckSpec)
 		c.body[field] = append(existing, spec)
-	case "execution_mode":
-		if value == "" || !domain.ValidExecutionMode(value) {
-			return errors.New("invalid mode (expected coordinator or direct)")
-		}
-		c.body[field] = value
-	case "review_action":
-		if !domain.CardReviewAction(value) {
-			return errors.New("invalid review-action (expected accept, rework or resubmit)")
-		}
-		c.body[field] = value
-	case "responder_kind":
-		if !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(value)) {
-			return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
-		}
-		c.body[field] = value
-	case "mode":
-		if !domain.ValidReviewPauseMode(value) {
-			return errors.New("invalid mode (expected local_rework or paused)")
-		}
-		c.body[field] = value
+	case "subject", "expected_result", "deliverable_kind", "delivery_target", "acceptance_criteria", "verification_method":
+		return c.setTaskSpecPostField(field, value)
 	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id", "expected_review_id", "expected_pause_id", "decision_id", "review_id":
 		if value == "" {
 			return errors.New("non-empty value required")
@@ -200,6 +243,9 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 		if strings.Contains(c.path, "{"+id+"}") {
 			c.ids[id] = fs.String(id, "", id+" identifier")
 		}
+	}
+	if requestCommandSupportsOptionalCard(command) {
+		c.optionalCard = fs.String("card", "", "optional card UUID for per-task operation (task_result_v1)")
 	}
 	for _, field := range strings.Fields(spec.fields) {
 		c.addField(fs, field)
@@ -254,6 +300,12 @@ func grantDaemon(endpoint string, grant app.RequestCredential) (local.DaemonConn
 }
 
 func (c *requestCLI) prepare() error {
+	if c.optionalCard != nil && *c.optionalCard != "" {
+		if !validCanonicalID(*c.optionalCard) {
+			return errors.New("invalid card identifier")
+		}
+		c.path = strings.Replace(c.path, "/{request}/", "/{request}/cards/"+*c.optionalCard+"/", 1)
+	}
 	for id, value := range c.ids {
 		valid := validCanonicalID(*value) ||
 			(id == "participant" && *value == domain.Coordinator) ||
@@ -422,7 +474,8 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 		return printOutput(out, "assignment credential written")
 	}
 	if c.method == "POST" || c.method == "DELETE" {
-		return printRequestPostReceipt(command, data, c.key, out, errOut)
+		cardScoped := c.optionalCard != nil && *c.optionalCard != ""
+		return printRequestPostReceipt(command, cardScoped, data, c.key, out, errOut)
 	}
 	if c.format == outputFormatText {
 		return printRequestTextOutput(command, data, out, errOut)
@@ -430,7 +483,7 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 	return printOutput(out, string(data))
 }
 
-func printRequestPostReceipt(command string, data json.RawMessage, key string, out, errOut io.Writer) int {
+func printRequestPostReceipt(command string, cardScoped bool, data json.RawMessage, key string, out, errOut io.Writer) int {
 	if code, handled := printReviewMutationReceipt(command, data, key, out, errOut); handled {
 		return code
 	}
@@ -442,25 +495,41 @@ func printRequestPostReceipt(command string, data json.RawMessage, key string, o
 		return printCommittedResult(out, errOut, "requests", string(data), fu.Request.ID, key)
 	}
 	if command == "run-checks" {
-		var runs []struct {
-			ID         string `json:"id"`
-			RunGroupID string `json:"run_group_id"`
-		}
-		if err := json.Unmarshal(data, &runs); err != nil || len(runs) == 0 || !validCanonicalID(runs[0].RunGroupID) {
-			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
-		}
-		for _, r := range runs {
-			if !validCanonicalID(r.ID) {
-				return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
-			}
-		}
-		return printCommittedResult(out, errOut, "requests", string(data), runs[0].RunGroupID, key)
+		return printRunChecksReceipt(cardScoped, data, key, out, errOut)
 	}
 	var record struct{ ID string }
 	if err := json.Unmarshal(data, &record); err != nil || !validCanonicalID(record.ID) {
 		return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
 	}
 	return printCommittedResult(out, errOut, "requests", string(data), record.ID, key)
+}
+
+func printRunChecksReceipt(cardScoped bool, data json.RawMessage, key string, out, errOut io.Writer) int {
+	if cardScoped {
+		var runs []domain.CardAcceptanceRun
+		if err := json.Unmarshal(data, &runs); err != nil || len(runs) == 0 {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
+		}
+		for _, r := range runs {
+			if !validCanonicalID(r.ID) || !validCanonicalID(r.RequestID) || !validCanonicalID(r.CardID) || r.ResultVersion < 1 {
+				return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
+			}
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), runs[0].ID, key)
+	}
+	var runs []struct {
+		ID         string `json:"id"`
+		RunGroupID string `json:"run_group_id"`
+	}
+	if err := json.Unmarshal(data, &runs); err != nil || len(runs) == 0 || !validCanonicalID(runs[0].RunGroupID) {
+		return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
+	}
+	for _, r := range runs {
+		if !validCanonicalID(r.ID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
+		}
+	}
+	return printCommittedResult(out, errOut, "requests", string(data), runs[0].RunGroupID, key)
 }
 
 func printReviewMutationReceipt(command string, data json.RawMessage, key string, out, errOut io.Writer) (int, bool) {

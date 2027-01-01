@@ -20,6 +20,8 @@ const (
 	RequestEventPlanRejected          = "plan_rejected"
 	RequestEventPlanResearchBlocked   = "plan_research_blocked"
 	RequestEventReviewCandidateReady  = "review_candidate_ready"
+	RequestEventCardResultAccepted    = "card_result_accepted"
+	RequestEventCardDeliveryUpdated   = "card_delivery_updated"
 
 	RequestBlockSourceACP             = "acp"
 	RequestBlockSourceReview          = "review"
@@ -111,6 +113,12 @@ type RequestEvent struct {
 	CardID             string   `json:"card_id,omitempty"`
 	CardVersion        int64    `json:"card_version,omitempty"`
 	CardVersions       []string `json:"card_versions,omitempty"`
+	ResultVersion      int64    `json:"result_version,omitempty"`
+	DeliverableKind    string   `json:"deliverable_kind,omitempty"`
+	DeliveryTarget     string   `json:"delivery_target,omitempty"`
+	PublicationState   string   `json:"publication_state,omitempty"`
+	ArtifactID         string   `json:"artifact_id,omitempty"`
+	ArtifactDigest     string   `json:"artifact_digest,omitempty"`
 	Revision           string   `json:"revision,omitempty"`
 	BlockSource        string   `json:"block_source,omitempty"`
 	Participant        string   `json:"participant,omitempty"`
@@ -138,7 +146,9 @@ func ValidRequestEventKind(kind string) bool {
 		RequestEventPlanRevisionRequested,
 		RequestEventPlanRejected,
 		RequestEventPlanResearchBlocked,
-		RequestEventReviewCandidateReady:
+		RequestEventReviewCandidateReady,
+		RequestEventCardResultAccepted,
+		RequestEventCardDeliveryUpdated:
 		return true
 	default:
 		return false
@@ -176,6 +186,14 @@ func isCanonicalRevision(s string) bool {
 	return err == nil
 }
 
+func isCanonicalSHA256(s string) bool {
+	if len(s) != 64 || strings.ToLower(s) != s {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
 // Validate checks that the event contains canonical identifiers, a valid
 // timestamp, and strictly only the typed metadata allowed for its kind.
 func (e RequestEvent) Validate() error {
@@ -187,6 +205,10 @@ func (e RequestEvent) Validate() error {
 		return e.validateDecision()
 	case RequestEventCardDone:
 		return e.validateCardDone()
+	case RequestEventCardResultAccepted:
+		return e.validateCardResultAccepted()
+	case RequestEventCardDeliveryUpdated:
+		return e.validateCardDeliveryUpdated()
 	case RequestEventRequestCompleted:
 		return e.validateCompleted()
 	case RequestEventClosedExternal:
@@ -208,11 +230,16 @@ func (e RequestEvent) hasCandidateReadyMetadata() bool {
 	return len(e.CardVersions) > 0 || e.ConsumedRounds != 0 || e.EffectiveMaxRounds != 0
 }
 
+func (e RequestEvent) hasTaskResultMetadata() bool {
+	return e.ResultVersion != 0 || e.DeliverableKind != "" || e.DeliveryTarget != "" ||
+		e.PublicationState != "" || e.ArtifactID != "" || e.ArtifactDigest != ""
+}
+
 func (e RequestEvent) validateClosedExternal() error {
 	if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" ||
 		e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" ||
 		e.CheckRunID != "" || e.CheckState != "" || e.ProposalVersion != 0 || e.ReasonCode != "" ||
-		e.hasCandidateReadyMetadata() {
+		e.hasCandidateReadyMetadata() || e.hasTaskResultMetadata() {
 		return Invalid("invalid request_closed_external event metadata")
 	}
 	return nil
@@ -235,9 +262,17 @@ func (e RequestEvent) validateReviewCandidateReady() error {
 }
 
 func (e RequestEvent) hasDisallowedCandidateReadyFields() bool {
-	return e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 ||
+	if e.CardID != "" && !isCanonicalUUID(e.CardID) {
+		return true
+	}
+	if e.ResultVersion < 0 || (e.ResultVersion > 0 && e.CardID == "") {
+		return true
+	}
+	return e.DecisionID != "" || e.CardVersion != 0 ||
 		e.BlockSource != "" || e.Participant != "" || e.ReviewState != "" ||
-		e.CheckRunID != "" || e.CheckState != "" || e.ProposalVersion != 0 || e.ReasonCode != ""
+		e.CheckRunID != "" || e.CheckState != "" || e.ProposalVersion != 0 || e.ReasonCode != "" ||
+		e.DeliverableKind != "" || e.DeliveryTarget != "" || e.PublicationState != "" ||
+		e.ArtifactID != "" || e.ArtifactDigest != ""
 }
 
 func validCardVersionRef(ref string) bool {
@@ -270,7 +305,7 @@ func (e RequestEvent) validateEnvelope() error {
 }
 
 func (e RequestEvent) validateDecision() error {
-	if !isCanonicalUUID(e.DecisionID) || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 || e.ReasonCode != "" || e.hasCandidateReadyMetadata() {
+	if !isCanonicalUUID(e.DecisionID) || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 || e.ReasonCode != "" || e.hasCandidateReadyMetadata() || e.hasTaskResultMetadata() {
 		return Invalid("invalid decision event metadata")
 	}
 	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
@@ -279,18 +314,57 @@ func (e RequestEvent) validateDecision() error {
 	return nil
 }
 
-func (e RequestEvent) validateCardDone() error {
-	if !isCanonicalUUID(e.CardID) || e.CardVersion < 1 || !isCanonicalRevision(e.Revision) || e.ProposalVersion != 0 || e.ReasonCode != "" || e.hasCandidateReadyMetadata() {
-		return Invalid("invalid card_done event metadata")
+func (e RequestEvent) hasNonCardLifecycleFields() bool {
+	return e.DecisionID != "" || e.BlockSource != "" || e.Participant != "" ||
+		e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" ||
+		e.ProposalVersion != 0 || e.ReasonCode != "" || e.hasCandidateReadyMetadata()
+}
+
+func (e RequestEvent) validDeliverableRef(kind string) bool {
+	if kind == DeliverableKindArtifact {
+		return e.Revision == "" && e.ArtifactID != "" && isCanonicalSHA256(e.ArtifactDigest)
 	}
-	if e.DecisionID != "" || e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
+	return isCanonicalRevision(e.Revision) && e.ArtifactID == "" && e.ArtifactDigest == ""
+}
+
+func (e RequestEvent) validateCardDone() error {
+	validRef := e.validDeliverableRef(DeliverableKindGit) || e.validDeliverableRef(DeliverableKindArtifact)
+	if !isCanonicalUUID(e.CardID) || e.CardVersion < 1 || !validRef ||
+		e.DeliverableKind != "" || e.DeliveryTarget != "" || e.PublicationState != "" ||
+		e.hasNonCardLifecycleFields() {
 		return Invalid("invalid card_done event metadata")
 	}
 	return nil
 }
 
+func (e RequestEvent) validateCardResultAccepted() error {
+	if !isCanonicalUUID(e.CardID) || e.CardVersion < 1 || e.ResultVersion < 1 ||
+		e.DeliverableKind == "" || !ValidDeliverableKind(e.DeliverableKind) ||
+		e.DeliveryTarget == "" || !ValidDeliveryTarget(e.DeliveryTarget) ||
+		!ValidCardPublicationState(e.PublicationState) ||
+		!e.validDeliverableRef(e.DeliverableKind) || e.hasNonCardLifecycleFields() {
+		return Invalid("invalid card_result_accepted event metadata")
+	}
+	return nil
+}
+
+func (e RequestEvent) validateCardDeliveryUpdated() error {
+	if !isCanonicalUUID(e.CardID) || e.ResultVersion < 1 || !ValidCardPublicationState(e.PublicationState) {
+		return Invalid("invalid card_delivery_updated event metadata")
+	}
+	if e.Revision != "" && !isCanonicalRevision(e.Revision) {
+		return Invalid("invalid card_delivery_updated revision")
+	}
+	if e.DecisionID != "" || e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" ||
+		e.CheckRunID != "" || e.CheckState != "" || e.ProposalVersion != 0 || e.ReasonCode != "" || e.hasCandidateReadyMetadata() ||
+		e.ArtifactID != "" || e.ArtifactDigest != "" {
+		return Invalid("invalid card_delivery_updated event metadata")
+	}
+	return nil
+}
+
 func (e RequestEvent) validateCompleted() error {
-	if !isCanonicalRevision(e.Revision) || e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.ProposalVersion != 0 || e.ReasonCode != "" || e.hasCandidateReadyMetadata() {
+	if (e.Revision != "" && !isCanonicalRevision(e.Revision)) || e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.ProposalVersion != 0 || e.ReasonCode != "" || e.hasCandidateReadyMetadata() || e.hasTaskResultMetadata() {
 		return Invalid("invalid request_completed event metadata")
 	}
 	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
@@ -300,7 +374,14 @@ func (e RequestEvent) validateCompleted() error {
 }
 
 func (e RequestEvent) validateBlocked() error {
-	if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 || e.hasCandidateReadyMetadata() {
+	if e.CardID != "" && !isCanonicalUUID(e.CardID) {
+		return Invalid("invalid work_blocked card_id")
+	}
+	if e.ResultVersion < 0 || (e.ResultVersion > 0 && e.CardID == "") {
+		return Invalid("invalid work_blocked result_version")
+	}
+	if e.DecisionID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 || e.hasCandidateReadyMetadata() ||
+		e.DeliverableKind != "" || e.DeliveryTarget != "" || e.PublicationState != "" || e.ArtifactID != "" || e.ArtifactDigest != "" {
 		return Invalid("invalid work_blocked event metadata")
 	}
 	switch e.BlockSource {
@@ -342,7 +423,7 @@ func (e RequestEvent) validateBlockedAcceptanceCheck() error {
 func (e RequestEvent) hasNonPlanMetadata() bool {
 	return e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" ||
 		e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" ||
-		e.CheckRunID != "" || e.CheckState != "" || e.hasCandidateReadyMetadata()
+		e.CheckRunID != "" || e.CheckState != "" || e.hasCandidateReadyMetadata() || e.hasTaskResultMetadata()
 }
 
 func (e RequestEvent) validatePlanProposalEvent() error {

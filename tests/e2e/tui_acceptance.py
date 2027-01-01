@@ -442,6 +442,8 @@ sys.exit(0)
                 assert proc.returncode == 0, f"daemon exited {proc.returncode}: {proc.stderr.read()}"
 
     def cli(self, *args):
+        if len(args) >= 2 and args[0] == "requests" and args[1] == "create" and "--protocol" not in args and "--execution-mode" not in args:
+            args = (*args, "--protocol", "review_flow_v1")
         out = subprocess.check_output(
             [str(BIN / "artelctl"), *args, "--endpoint", self.endpoint, "--token-file", str(self.token)],
             env=self.env, text=True, timeout=10,

@@ -31,6 +31,7 @@ type Command struct {
 	RootPath         *string                       `json:"root_path,omitempty"`
 	Description      *string                       `json:"description,omitempty"`
 	ReviewMode       *domain.ReviewMode            `json:"review_mode,omitempty"`
+	WorkspaceMode    *string                       `json:"workspace_mode,omitempty"`
 	AcceptanceChecks *[]domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
 	Archived         *bool                         `json:"archived,omitempty"`
 	ExpectedVersion  int64                         `json:"expected_version,omitempty"`
@@ -192,6 +193,15 @@ func createProject(snap *store.Snapshot, c Command, now string, e *store.Event) 
 		}
 		p.ReviewMode = *c.ReviewMode
 	}
+	if c.WorkspaceMode != nil {
+		if !domain.ValidProjectWorkspaceMode(*c.WorkspaceMode) {
+			return nil, domain.Invalid("workspace_mode must be git or none")
+		}
+		p.WorkspaceMode = domain.NormalizeProjectWorkspaceMode(*c.WorkspaceMode)
+	}
+	if p.EffectiveWorkspaceMode() == domain.ProjectWorkspaceModeNone && p.ReviewMode == domain.ReviewModeRevmux {
+		return nil, domain.Invalid("revmux review mode requires a git workspace project")
+	}
 	if c.AcceptanceChecks != nil {
 		normalized, err := domain.ValidateAcceptanceCheckSpecs(*c.AcceptanceChecks)
 		if err != nil {
@@ -222,6 +232,14 @@ func project(snap *store.Snapshot, id string) (*domain.Project, error) {
 
 func applyProjectFields(p *domain.Project, c Command) error {
 	var err error
+	if c.WorkspaceMode != nil {
+		if !domain.ValidProjectWorkspaceMode(*c.WorkspaceMode) {
+			return domain.Invalid("workspace_mode must be git or none")
+		}
+		if domain.NormalizeProjectWorkspaceMode(*c.WorkspaceMode) != p.EffectiveWorkspaceMode() {
+			return domain.Conflict("project workspace_mode is immutable after creation")
+		}
+	}
 	if c.Name != nil {
 		p.Name = *c.Name
 	}
@@ -231,6 +249,9 @@ func applyProjectFields(p *domain.Project, c Command) error {
 	if c.ReviewMode != nil {
 		if !domain.ValidReviewMode(*c.ReviewMode) {
 			return domain.Invalid("invalid project review mode")
+		}
+		if p.EffectiveWorkspaceMode() == domain.ProjectWorkspaceModeNone && *c.ReviewMode == domain.ReviewModeRevmux {
+			return domain.Invalid("revmux review mode requires a git workspace project")
 		}
 		if p.EffectiveReviewMode() != *c.ReviewMode {
 			p.ReviewMode = *c.ReviewMode
@@ -265,7 +286,7 @@ func editProject(snap *store.Snapshot, c Command, now string, e *store.Event) (a
 	}
 	before := *p
 	// Only an explicit unarchive may change an archived project.
-	if p.Archived && (c.Archived == nil || *c.Archived || c.Name != nil || c.RootPath != nil || c.Description != nil || c.ReviewMode != nil || c.AcceptanceChecks != nil) {
+	if p.Archived && (c.Archived == nil || *c.Archived || c.Name != nil || c.RootPath != nil || c.Description != nil || c.ReviewMode != nil || c.WorkspaceMode != nil || c.AcceptanceChecks != nil) {
 		return nil, domain.Conflict("project is archived")
 	}
 	if err := applyProjectFields(p, c); err != nil {

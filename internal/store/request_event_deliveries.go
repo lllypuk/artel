@@ -146,6 +146,12 @@ func decodeRequestEventFromRow(instanceID string, ev *domain.RequestEvent, rawRe
 	ev.CardID = payload.CardID
 	ev.CardVersion = payload.CardVersion
 	ev.CardVersions = payload.CardVersions
+	ev.ResultVersion = payload.ResultVersion
+	ev.DeliverableKind = payload.DeliverableKind
+	ev.DeliveryTarget = payload.DeliveryTarget
+	ev.PublicationState = payload.PublicationState
+	ev.ArtifactID = payload.ArtifactID
+	ev.ArtifactDigest = payload.ArtifactDigest
 	ev.Revision = payload.Revision
 	ev.BlockSource = payload.BlockSource
 	ev.Participant = payload.Participant

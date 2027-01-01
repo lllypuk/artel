@@ -58,7 +58,7 @@ func setupCandidateCommitFixture(t *testing.T) candidateCommitFixture {
 	ws := NewRequestWorkspaces(db, dataDir)
 
 	resCreate, err := ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID, Goal: "test candidate commit",
+		ProjectID: proj.ID, Goal: "test candidate commit", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatalf("create request: %v", err)

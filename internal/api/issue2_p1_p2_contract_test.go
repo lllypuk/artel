@@ -76,7 +76,7 @@ func TestIssue2P1P2OpenAPIContractsAndAuthBoundaries(t *testing.T) {
 
 	// Create, start, submit, accept, and close parent request A.
 	reqBody := request(t, ownerH, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+proj.ID+`","goal":"parent A"}`, uuid.NewV4().String(), http.StatusOK)
+		`{"project_id":"`+proj.ID+`","goal":"parent A","protocol_version":"review_flow_v1"}`, uuid.NewV4().String(), http.StatusOK)
 	var reqA domain.Request
 	_ = json.Unmarshal(reqBody, &reqA)
 

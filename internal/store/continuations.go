@@ -405,13 +405,17 @@ func (t *requestTx) persistFollowUpChild(
 	if err := t.validateFollowUpExecutionModeTx(projectID, execMode, guard); err != nil {
 		return domain.FollowUpCreateResult{}, err
 	}
+	childProtocol := domain.RequestProtocolReviewFlow
+	if execMode != domain.ExecutionModeDirect && t.request.UsesTaskResult() {
+		childProtocol = domain.RequestProtocolTaskResult
+	}
 	child := domain.Request{
 		ID:              uuid.NewV4().String(),
 		ProjectID:       projectID,
 		Goal:            in.Goal,
 		DeliveryGoalID:  in.DeliveryGoalID,
 		FlowUnitID:      flowLink.unitID,
-		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		ProtocolVersion: childProtocol,
 		State:           "todo",
 		Coordinator:     domain.Coordinator,
 		ReviewRequired:  mode == domain.ReviewModeRevmux,

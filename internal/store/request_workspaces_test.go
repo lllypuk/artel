@@ -46,7 +46,7 @@ func seedV11WorkspaceDB(t *testing.T, path string) (projectID, projectRoot, reqI
 	projectRoot = t.TempDir()
 	p, _ := seedAt(t, s, projectRoot)
 	old := workBoard{t, s, p.ID}
-	reqID = old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: p.ID, Goal: "v11 open request"})
+	reqID = old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: p.ID, Goal: "v11 open request", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	old.legacyAction(reqID, "coordinator", "", "start", RequestInput{})
 	cardID = old.legacyAction(reqID, "coordinator", "", "add-card", RequestInput{Title: "v11 card"})
 	old.sql("INSERT INTO acp_request_queue(request_id,project_id,workspace) VALUES(?,?,?)", reqID, p.ID, projectRoot)

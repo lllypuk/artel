@@ -464,7 +464,7 @@ func handoffRecoveryRequestTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment)
 	if executionMode == domain.ExecutionModeDirect {
 		return "", false, nil
 	}
-	if protocol != domain.RequestProtocolReviewFlow {
+	if !domain.ProtocolUsesReviewFlow(protocol) {
 		return "", false, nil
 	}
 	if state != "in_progress" || archived {
@@ -479,6 +479,19 @@ func handoffRecoveryRequestTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment)
 	}
 	if activeReview {
 		return "", false, nil
+	}
+	if domain.ProtocolUsesTaskResult(protocol) && a.Participant != domain.Coordinator {
+		if hasCardRev, err := hasTable(ctx, tx, "card_reviews"); err != nil {
+			return "", false, err
+		} else if hasCardRev {
+			var activeCardReview bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM card_reviews WHERE request_id=? AND card_id=? AND state IN ('pending','running'))", a.RequestID, a.Participant).Scan(&activeCardReview); err != nil {
+				return "", false, err
+			}
+			if activeCardReview {
+				return "", false, nil
+			}
+		}
 	}
 	return projectRoot, true, nil
 }
@@ -541,7 +554,14 @@ func handoffRecoveryBindingActualTx(ctx context.Context, tx *sql.Tx, a *ACPAssig
 }
 
 func handoffRecoveryWorkspaceActualTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, projectRoot string) (RequestWorkspace, bool, error) {
-	ws, hasWS, err := loadRequestWorkspace(ctx, tx, a.RequestID)
+	var ws RequestWorkspace
+	var hasWS bool
+	var err error
+	if domain.ProtocolUsesTaskResult(a.ProtocolVersion) && a.Participant != domain.Coordinator {
+		ws, hasWS, err = loadCardWorkspace(ctx, tx, a.Participant)
+	} else {
+		ws, hasWS, err = loadRequestWorkspace(ctx, tx, a.RequestID)
+	}
 	if err != nil {
 		return RequestWorkspace{}, false, err
 	}
@@ -551,7 +571,7 @@ func handoffRecoveryWorkspaceActualTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 	if ws.ProjectRoot != a.Workspace || ws.RepoCommonDir == "" {
 		return RequestWorkspace{}, false, nil
 	}
-	if ws.Branch != RequestWorkspaceBranchPrefix+a.RequestID {
+	if ws.Branch != ws.ExpectedBranch() {
 		return RequestWorkspace{}, false, nil
 	}
 	actual, err := handoffRecoveryBindingActualTx(ctx, tx, a, projectRoot, ws)

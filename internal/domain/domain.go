@@ -28,6 +28,7 @@ type Project struct {
 	Name             string                `json:"name"`
 	RootPath         string                `json:"root_path"`
 	Description      string                `json:"description"`
+	WorkspaceMode    string                `json:"workspace_mode,omitempty"`
 	ReviewMode       ReviewMode            `json:"review_mode,omitempty"`
 	AcceptanceChecks []AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
 	Version          int64                 `json:"version"`
@@ -35,6 +36,12 @@ type Project struct {
 	Archived         bool                  `json:"archived"`
 	CreatedAt        string                `json:"created_at"`
 	UpdatedAt        string                `json:"updated_at"`
+}
+
+// EffectiveWorkspaceMode returns the project's configured workspace mode,
+// defaulting to git when unset.
+func (p Project) EffectiveWorkspaceMode() string {
+	return NormalizeProjectWorkspaceMode(p.WorkspaceMode)
 }
 
 // EffectiveReviewMode returns the project's configured review mode, defaulting

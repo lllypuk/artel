@@ -130,7 +130,7 @@ func seedKanbanAPIFixture(t *testing.T, st *store.Store, raw, protected http.Han
 	p2 := overviewIDFromBody(t, request(t, raw, http.MethodPost, "/v1/projects", string(p2Body), uuid.NewV4().String(), http.StatusCreated))
 
 	standaloneID := overviewIDFromBody(t, reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+p1+`","goal":"Standalone API task"}`, uuid.NewV4().String(), http.StatusOK))
+		`{"project_id":"`+p1+`","goal":"Standalone API task","protocol_version":"review_flow_v1"}`, uuid.NewV4().String(), http.StatusOK))
 	inst, err := st.RequestInstance(t.Context())
 	if err != nil {
 		t.Fatal(err)

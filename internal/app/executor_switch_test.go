@@ -104,7 +104,7 @@ func startRequestWithCards(t *testing.T, f executorSwitchFixture, goal string, t
 	t.Helper()
 	ctx := t.Context()
 	resC, err := f.ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: f.projID, Goal: goal,
+		ProjectID: f.projID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -510,7 +510,7 @@ func TestSwitchExecutorBoundProjectRealPreflightMonotonicAttemptsAndBlockGuard(t
 		if err != nil {
 			t.Fatalf("resolveClaimedProfileForDispatch(%s): %v", a.Participant, err)
 		}
-		_, _, _, reason, failObs, err := workers.preflightTurn(ctx, instance, snap, snap.Resolved.Config.Artelctl, a, prof, prof.Key(a.Workspace), w.RepoDir, f.ws)
+		_, _, _, _, reason, failObs, err := workers.preflightTurn(ctx, instance, snap, snap.Resolved.Config.Artelctl, a, prof, prof.Key(a.Workspace), w.RepoDir, f.ws)
 		if err != nil || reason != "" {
 			t.Fatalf("REAL preflightTurn failed for %s (model=%s): reason=%q failObs=%+v err=%v", a.Participant, prof.Model, reason, failObs, err)
 		}
@@ -543,7 +543,7 @@ func TestSwitchExecutorBoundProjectRealPreflightMonotonicAttemptsAndBlockGuard(t
 			staleSnap.Resolved.BoundProjects = map[string]domain.ProjectACPBinding{
 				f.projID: {ProjectID: f.projID, Version: 99, CanonicalRoot: f.repoDir, RepoCommonDir: filepath.Join(f.repoDir, ".git")},
 			}
-			_, _, _, driftReason, driftObs, driftErr := workers.preflightTurn(ctx, instance, &staleSnap, snap.Resolved.Config.Artelctl, a, prof, prof.Key(a.Workspace), w.RepoDir, f.ws)
+			_, _, _, _, driftReason, driftObs, driftErr := workers.preflightTurn(ctx, instance, &staleSnap, snap.Resolved.Config.Artelctl, a, prof, prof.Key(a.Workspace), w.RepoDir, f.ws)
 			if driftErr != nil || driftReason == "" || driftObs.FailureKind != acp.FailureConfig {
 				t.Fatalf("expected FailureConfig after project binding version drift, got reason=%q obs=%+v err=%v", driftReason, driftObs, driftErr)
 			}

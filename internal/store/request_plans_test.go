@@ -36,8 +36,9 @@ func mustCreateProject(t *testing.T, s *Store, name string) domain.Project {
 func mustCreateWorkRequest(t *testing.T, s *Store, projectID, goal string) domain.Request {
 	t.Helper()
 	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: projectID,
-		Goal:      goal,
+		ProjectID:       projectID,
+		Goal:            goal,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

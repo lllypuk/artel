@@ -242,7 +242,7 @@ func setupSubmittedCardForTechOpTest(t *testing.T, s *Store, proj domain.Project
 	t.Helper()
 	ctx := t.Context()
 	resCreate, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "verify tech op CAS and shared budget",
+		ProjectID: proj.ID, Goal: "verify tech op CAS and shared budget", ProtocolVersion: domain.RequestProtocolReviewFlow,
 		AcceptanceChecks: []domain.AcceptanceCheckSpec{{
 			ID: "unit", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "unit",
 		}},
@@ -479,7 +479,7 @@ func TestTechOpRetryBlockOwnershipAnd1CReverseRace(t *testing.T) {
 	s := openTestStoreV44(t)
 	proj := mustCreateProject(t, s, "retry-block-and-1c-race")
 
-	resCreate, _ := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{ProjectID: proj.ID, Goal: "verify fences"})
+	resCreate, _ := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{ProjectID: proj.ID, Goal: "verify fences", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	var req domain.Request
 	_ = json.Unmarshal(resCreate.Body, &req)
 	mustInsertReadyWorkspace(t, s, req.ID, proj.RootPath, strings.Repeat("1", 40))

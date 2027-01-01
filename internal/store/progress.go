@@ -27,6 +27,161 @@ func buildRequestProgressTx(
 	return buildRequestProgressTxWithOpts(ctx, tx, req, criteria, outcomes, candidateRev, progressReadOpts{})
 }
 
+func filterCriteriaForOutcomes(criteria *domain.RequestAcceptanceCriteria, outcomes []domain.AcceptanceCheckOutcome) *domain.RequestAcceptanceCriteria {
+	if criteria == nil || len(outcomes) == 0 {
+		return nil
+	}
+	present := make(map[string]bool, len(outcomes))
+	for _, oc := range outcomes {
+		present[oc.CheckID] = true
+	}
+	filtered := make([]domain.AcceptanceCheckSpec, 0, len(outcomes))
+	for _, chk := range criteria.Checks {
+		if present[chk.ID] {
+			filtered = append(filtered, chk)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	cp := *criteria
+	cp.Checks = filtered
+	return &cp
+}
+
+func resolveTaskResultProgressReviewTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	req domain.Request,
+	cardsByID map[string]domain.RequestCard,
+	allReady bool,
+) (reviewRequired, reviewSatisfied bool, err error) {
+	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
+	reqRequired, err := rt.resolvedReviewRequired()
+	if err != nil {
+		return false, false, err
+	}
+	hasGit := len(cardsByID) == 0
+	for _, c := range cardsByID {
+		if c.Spec.EffectiveDeliverableKind() != domain.DeliverableKindArtifact {
+			hasGit = true
+			break
+		}
+	}
+	if !reqRequired || !hasGit {
+		return false, allReady, nil
+	}
+	if req.State == "done" && req.Result != nil {
+		return true, true, nil
+	}
+	if !allReady {
+		return true, false, nil
+	}
+	for _, c := range cardsByID {
+		if c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
+			continue
+		}
+		st, hasState, err := loadCardResultStateTx(ctx, tx, c.ID)
+		if err != nil {
+			return true, false, err
+		}
+		ver := st.AcceptedResultVersion
+		if !hasState || ver < 1 {
+			ver = st.LatestResultVersion
+		}
+		res, hasRes, err := loadCardResultByVersionTx(ctx, tx, req.ID, c.ID, ver)
+		if err != nil {
+			return true, false, err
+		}
+		if !hasRes || res.HeadRevision == "" {
+			return true, false, nil
+		}
+		if err := verifyCardLatestReviewPassedTx(ctx, tx, c.ID, res, "closing request"); err != nil {
+			if isExpectedStaleConflict(err) {
+				return true, false, nil
+			}
+			return true, false, err
+		}
+	}
+	return true, true, nil
+}
+
+func buildTaskResultRequestProgressTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	req domain.Request,
+	cardsByID map[string]domain.RequestCard,
+	criteria *domain.RequestAcceptanceCriteria,
+	outcomes []domain.AcceptanceCheckOutcome,
+	opts progressReadOpts,
+	blocked, checkAdmissionBlocked, activeChecks bool,
+	reworkCards, reverifyCards, pendingConsultation int,
+) (domain.RequestProgressSummary, error) {
+	tp, err := computeRequestTaskProgressTx(ctx, tx, req.ID)
+	if err != nil {
+		return domain.RequestProgressSummary{}, err
+	}
+	allReady := tp.Total > 0 && tp.Completed == tp.Total && tp.Remaining == 0
+	checksTotal := len(outcomes)
+	verifierUnavailReason := ""
+	if checksTotal > 0 {
+		applicableCriteria := filterCriteriaForOutcomes(criteria, outcomes)
+		_, verifierUnavailReason = progressCriteriaPolicySummary(applicableCriteria, opts.AcceptancePolicy, outcomes)
+	}
+	reviewRequired, reviewSatisfied, err := resolveTaskResultProgressReviewTx(ctx, tx, req, cardsByID, allReady)
+	if err != nil {
+		return domain.RequestProgressSummary{}, err
+	}
+	return domain.BuildRequestProgressSummary(domain.RequestProgressInput{
+		State:                     req.State,
+		HasResult:                 req.Result != nil,
+		Blocked:                   blocked,
+		CheckAdmissionBlocked:     checkAdmissionBlocked,
+		TotalCards:                tp.Total,
+		AcceptedCards:             tp.Completed,
+		ReworkCards:               reworkCards,
+		ReverifyCards:             reverifyCards,
+		PendingConsultationCards:  pendingConsultation,
+		HasCandidateRevision:      allReady,
+		ActiveChecksRunning:       activeChecks,
+		PerCardChecks:             true,
+		VerifierUnavailableReason: verifierUnavailReason,
+		ChecksTotal:               checksTotal,
+		CheckOutcomes:             outcomes,
+		ReviewRequired:            reviewRequired,
+		ReviewSatisfied:           reviewSatisfied,
+	}), nil
+}
+
+func summarizeProgressCardCounts(req domain.Request, cardsByID map[string]domain.RequestCard) (acceptedCards, reworkCards, reverifyCards, pendingConsultation int) {
+	memo := make(map[string]bool, len(cardsByID))
+	visiting := make(map[string]bool, len(cardsByID))
+	for id, c := range cardsByID {
+		if c.InConsultation() {
+			pendingConsultation++
+		}
+		switch c.ReviewStatus {
+		case domain.CardReviewStatusReworkRequested:
+			reworkCards++
+		case domain.CardReviewStatusReverifyRequired:
+			reverifyCards++
+		}
+		switch {
+		case req.State == "done":
+			if c.State == "done" {
+				acceptedCards++
+			}
+		case req.UsesReviewFlow():
+			if cardAcceptanceValidForProtocol(req.ProtocolVersion, id, cardsByID, memo, visiting) {
+				acceptedCards++
+			}
+		case c.State == "done":
+			acceptedCards++
+		}
+	}
+	return acceptedCards, reworkCards, reverifyCards, pendingConsultation
+}
+
 func buildRequestProgressTxWithOpts(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -57,39 +212,14 @@ func buildRequestProgressTxWithOpts(
 		return domain.RequestProgressSummary{}, err
 	}
 	totalCards := len(cardsByID)
-	acceptedCards := 0
-	reworkCards := 0
-	reverifyCards := 0
-	pendingConsultation := 0
-	memo := make(map[string]bool, totalCards)
-	visiting := make(map[string]bool, totalCards)
-	for id, c := range cardsByID {
-		if c.InConsultation() {
-			pendingConsultation++
-		}
-		switch c.ReviewStatus {
-		case domain.CardReviewStatusReworkRequested:
-			reworkCards++
-		case domain.CardReviewStatusReverifyRequired:
-			reverifyCards++
-		}
-		switch {
-		case req.State == "done":
-			if c.State == "done" {
-				acceptedCards++
-			}
-		case req.UsesReviewFlow():
-			if cardAcceptanceValid(id, cardsByID, memo, visiting) {
-				acceptedCards++
-			}
-		case c.State == "done":
-			acceptedCards++
-		}
-	}
+	acceptedCards, reworkCards, reverifyCards, pendingConsultation := summarizeProgressCardCounts(req, cardsByID)
 
 	blocked, checkAdmissionBlocked, activeChecks, err := requestProgressBlockersTx(ctx, tx, req, opts.CallerClaim)
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
+	}
+	if req.UsesTaskResult() {
+		return buildTaskResultRequestProgressTx(ctx, tx, req, cardsByID, criteria, outcomes, opts, blocked, checkAdmissionBlocked, activeChecks, reworkCards, reverifyCards, pendingConsultation)
 	}
 	reviewSatisfied, err := resolveProgressReviewSatisfiedTx(ctx, tx, req, candidateRev, opts.CandidateInvalid)
 	if err != nil {
@@ -98,7 +228,7 @@ func buildRequestProgressTxWithOpts(
 	checksTotal, verifierUnavailReason := progressCriteriaPolicySummary(criteria, opts.AcceptancePolicy, outcomes)
 	return domain.BuildRequestProgressSummary(domain.RequestProgressInput{
 		State:                     req.State,
-		HasResult:                 req.Result != nil && validRevision(req.Result.Revision),
+		HasResult:                 req.Result != nil && (validRevision(req.Result.Revision) || req.UsesTaskResult()),
 		Blocked:                   blocked || opts.CandidateInvalid,
 		CheckAdmissionBlocked:     checkAdmissionBlocked || opts.CandidateInvalid,
 		TotalCards:                totalCards,
@@ -146,6 +276,40 @@ func resolveProgressReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domai
 	return latestReviewSatisfiedTx(ctx, tx, req, candidateRev)
 }
 
+func requestHasActiveCardChecksTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	hasCardAcc, err := hasTable(ctx, tx, "card_acceptance_runs")
+	if err != nil || !hasCardAcc {
+		return false, err
+	}
+	var active bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM card_acceptance_runs
+ WHERE request_id=? AND state IN ('queued','running') AND superseded_by=''
+)`, requestID).Scan(&active)
+	return active, err
+}
+
+func requestHasActiveReviewsTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	hasReviews, err := hasTable(ctx, tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return false, err
+	}
+	var active bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM request_reviews
+ WHERE request_id=? AND state IN ('pending','running')
+)`, requestID).Scan(&active)
+	return active, err
+}
+
+func requestHasAnyActiveChecksTx(ctx context.Context, tx *sql.Tx, rt requestTx, req domain.Request) (bool, error) {
+	active, err := rt.hasActiveAcceptanceChecks()
+	if err != nil || active || !req.UsesTaskResult() {
+		return active, err
+	}
+	return requestHasActiveCardChecksTx(ctx, tx, req.ID)
+}
+
 func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request, callerClaim string) (blocked, checkAdmissionBlocked, activeChecks bool, err error) {
 	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
 	reqBlocked, err := rt.isRequestBlocked()
@@ -160,18 +324,11 @@ func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 	if err != nil {
 		return false, false, false, err
 	}
-	var activeReview bool
-	if hasReviews, hErr := hasTable(ctx, tx, "request_reviews"); hErr != nil {
-		return false, false, false, hErr
-	} else if hasReviews {
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM request_reviews
- WHERE request_id=? AND state IN ('pending','running')
-)`, req.ID).Scan(&activeReview); err != nil {
-			return false, false, false, err
-		}
+	activeReview, err := requestHasActiveReviewsTx(ctx, tx, req.ID)
+	if err != nil {
+		return false, false, false, err
 	}
-	activeChecks, err = rt.hasActiveAcceptanceChecks()
+	activeChecks, err = requestHasAnyActiveChecksTx(ctx, tx, rt, req)
 	if err != nil {
 		return false, false, false, err
 	}

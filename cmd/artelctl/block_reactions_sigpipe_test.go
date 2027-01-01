@@ -50,7 +50,7 @@ func seedSigpipeBlockedRequest(t *testing.T, s *store.Store, endpoint, ownerToke
 		t.Fatal(err)
 	}
 
-	reqOut, _ := callRequestsCLI(t, 0, "create", "--endpoint", endpoint, "--token-file", ownerTokenPath, "--project", proj.ID, "--goal", "SIGPIPE block test")
+	reqOut, _ := callRequestsCLI(t, 0, "create", "--endpoint", endpoint, "--token-file", ownerTokenPath, "--project", proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "SIGPIPE block test")
 	var req domain.Request
 	if err := json.Unmarshal([]byte(reqOut), &req); err != nil {
 		t.Fatal(err)

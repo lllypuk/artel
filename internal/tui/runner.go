@@ -327,7 +327,7 @@ func requestViewTargetKey(action Action) string {
 	case ViewRequest:
 		return "req:" + action.RequestID
 	case ViewRequestDiff:
-		return "diff:" + action.RequestID + ":" + action.DiffScope
+		return "diff:" + action.RequestID + ":" + action.CardID + ":" + action.DiffScope
 	}
 	return ""
 }
@@ -679,9 +679,13 @@ func (r *runner) refreshOpenRequestDiff(diff *RequestDiffDetail, manual bool) {
 	}
 	scope := diff.Scope
 	if scope == "" {
-		scope = "local"
+		if diff.CardID != "" {
+			scope = "task"
+		} else {
+			scope = "local"
+		}
 	}
-	act := Action{Kind: ActionFetchDetail, View: ViewRequestDiff, RequestID: diff.RequestID, DiffScope: scope}
+	act := Action{Kind: ActionFetchDetail, View: ViewRequestDiff, RequestID: diff.RequestID, CardID: diff.CardID, DiffScope: scope}
 	target := actionTargetKey(act)
 	if !manual && !diff.Loaded && r.detailInFlight && r.detailTarget == target {
 		return

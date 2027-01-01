@@ -23,6 +23,31 @@ func (t *requestTx) requireReviewFlowCloseReady() error {
 	if !t.request.UsesReviewFlow() {
 		return nil
 	}
+	if err := t.requireReviewFlowCloseReadyBase(); err != nil {
+		return err
+	}
+	if t.request.UsesTaskResult() {
+		if activeRev, err := hasActiveCardReviewForRequestTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return err
+		} else if activeRev {
+			return domain.Conflict("card review is still in progress")
+		}
+		if hasTbl, err := hasTable(t.ctx, t.tx, "card_acceptance_runs"); err != nil {
+			return err
+		} else if hasTbl {
+			var activeChk bool
+			if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(SELECT 1 FROM card_acceptance_runs WHERE request_id=? AND state IN ('queued','running') AND superseded_by='')`, t.RequestID).Scan(&activeChk); err != nil {
+				return err
+			}
+			if activeChk {
+				return domain.Conflict("card acceptance checks are still in progress")
+			}
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) requireReviewFlowCloseReadyBase() error {
 	blocked, err := t.isRequestBlocked()
 	if err != nil {
 		return err
@@ -70,10 +95,14 @@ func (t *requestTx) validateReviewFlowMoveWithPolicy(c domain.RequestCard, in Re
 	if err := domain.CheckVersion(in.ExpectedVersion, c.Version); err != nil {
 		return nil, "", err
 	}
-	if err := validateReviewFlowStageAndAction(c.State, in); err != nil {
+	if err := validateReviewFlowStageAndActionForProtocol(t.request.ProtocolVersion, c.State, in); err != nil {
 		return nil, "", err
 	}
-	if !domain.CanPerformReviewFlowMove(c.State, in.State, in.ReviewAction) {
+	allowed := domain.CanPerformReviewFlowMove(c.State, in.State, in.ReviewAction)
+	if t.request.UsesTaskResult() {
+		allowed = domain.CanPerformTaskResultMove(c.State, in.State, in.ReviewAction)
+	}
+	if !allowed {
 		return nil, "", domain.Conflict("card transition unavailable")
 	}
 	directBlockEventID := ""
@@ -102,13 +131,18 @@ func (t *requestTx) validateReviewFlowMoveWithPolicy(c domain.RequestCard, in Re
 	return deps, directBlockEventID, err
 }
 
-func validateReviewFlowStageAndAction(from string, in RequestInput) error {
+func validateReviewFlowStageAndActionForProtocol(protocolVersion, from string, in RequestInput) error {
 	if !domain.CardStage(in.State) {
 		return domain.Invalid("invalid card transition")
 	}
 	if in.ReviewAction != "" {
 		if !domain.CardReviewAction(in.ReviewAction) {
 			return domain.Invalid("invalid review action")
+		}
+		if domain.ProtocolUsesTaskResult(protocolVersion) &&
+			in.ReviewAction == domain.CardReviewActionRework &&
+			from == "done" && (in.State == "done" || in.State == "review") {
+			return nil
 		}
 		if in.State != from {
 			return domain.Invalid("review action state must match current card stage")
@@ -123,7 +157,11 @@ func validateReviewFlowStageAndAction(from string, in RequestInput) error {
 
 func (t *requestTx) validateReviewFlowRoleAndReason(from string, in RequestInput) error {
 	if t.Actor == domain.Coordinator {
-		if !domain.CanCoordinatorPerformReviewFlowMove(from, in.State, in.ReviewAction) {
+		allowed := domain.CanCoordinatorPerformReviewFlowMove(from, in.State, in.ReviewAction)
+		if t.request.UsesTaskResult() {
+			allowed = domain.CanCoordinatorPerformTaskResultMove(from, in.State, in.ReviewAction)
+		}
+		if !allowed {
 			return requestDenied()
 		}
 		if !validResultText(in.Reason, 4096, true) {
@@ -134,8 +172,8 @@ func (t *requestTx) validateReviewFlowRoleAndReason(from string, in RequestInput
 	if !domain.CanDeveloperPerformReviewFlowMove(from, in.State, in.ReviewAction) {
 		return requestDenied()
 	}
-	if !validResultText(in.Reason, 4096, false) {
-		return domain.Invalid("invalid reason")
+	if !validResultText(in.Reason, 4096, false) || !validResultText(in.Evidence, 8192, false) {
+		return domain.Invalid("invalid reason or evidence")
 	}
 	return nil
 }
@@ -175,7 +213,42 @@ func validateReviewFlowCardStatus(c domain.RequestCard, in RequestInput) error {
 	}
 }
 
+func validateTaskResultArtifactMove(c domain.RequestCard, in RequestInput) error {
+	if in.Revision != "" {
+		return domain.Invalid("artifact deliverable must not specify a git revision")
+	}
+	switch {
+	case in.ReviewAction == domain.CardReviewActionRework || (in.ReviewAction == "" && in.State == "development"):
+		if in.ArtifactContent != "" || in.ArtifactMediaType != "" {
+			return domain.Invalid("artifact_content is only allowed on submission or resubmission")
+		}
+		return nil
+	case in.ReviewAction == domain.CardReviewActionResubmit || (in.ReviewAction == "" && c.State == "development" && in.State == "review"):
+		if !validResultText(in.ArtifactContent, maxCardArtifactBytes, true) {
+			return domain.Invalid("non-empty UTF-8 artifact_content required (max 192 KiB)")
+		}
+		if !validResultText(in.Evidence, 8192, true) {
+			return domain.Invalid("non-empty verification evidence required when submitting an artifact deliverable")
+		}
+		if _, err := normalizeArtifactMediaType(in.ArtifactMediaType); err != nil {
+			return err
+		}
+		return nil
+	default:
+		if in.ArtifactContent != "" || in.ArtifactMediaType != "" {
+			return domain.Invalid("artifact_content is only allowed on submission or resubmission")
+		}
+		return nil
+	}
+}
+
 func validateReviewFlowRevision(c domain.RequestCard, in RequestInput) error {
+	if c.Spec != nil && c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
+		return validateTaskResultArtifactMove(c, in)
+	}
+	if in.ArtifactContent != "" || in.ArtifactMediaType != "" {
+		return domain.Invalid("artifact_content is only supported for artifact deliverable cards")
+	}
 	switch {
 	case in.ReviewAction == domain.CardReviewActionRework || (in.ReviewAction == "" && in.State == "development"):
 		if in.Revision != "" {
@@ -230,7 +303,7 @@ func (t *requestTx) loadRequestCardsMap() (map[string]domain.RequestCard, error)
 	return cards, nil
 }
 
-func cardAcceptanceValid(cardID string, cards map[string]domain.RequestCard, memo map[string]bool, visiting map[string]bool) bool {
+func cardAcceptanceValidForProtocol(protocolVersion, cardID string, cards map[string]domain.RequestCard, memo map[string]bool, visiting map[string]bool) bool {
 	if valid, ok := memo[cardID]; ok {
 		return valid
 	}
@@ -238,7 +311,20 @@ func cardAcceptanceValid(cardID string, cards map[string]domain.RequestCard, mem
 		return false
 	}
 	c, ok := cards[cardID]
-	if !ok || !c.HasValidAcceptance() || !validRevision(c.Revision) {
+	if !ok {
+		memo[cardID] = false
+		return false
+	}
+	if domain.ProtocolUsesTaskResult(protocolVersion) {
+		if !c.HasValidTaskResultAcceptance() {
+			memo[cardID] = false
+			return false
+		}
+		if (c.Spec == nil || c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindGit) && !validRevision(c.Revision) {
+			memo[cardID] = false
+			return false
+		}
+	} else if !c.HasValidAcceptance() || !validRevision(c.Revision) {
 		memo[cardID] = false
 		return false
 	}
@@ -254,7 +340,7 @@ func cardAcceptanceValid(cardID string, cards map[string]domain.RequestCard, mem
 		pinned[d.CardID] = d
 	}
 	for _, depID := range c.DependsOn {
-		if !cardAcceptanceValid(depID, cards, memo, visiting) {
+		if !cardAcceptanceValidForProtocol(protocolVersion, depID, cards, memo, visiting) {
 			memo[cardID] = false
 			return false
 		}
@@ -287,7 +373,7 @@ func (t *requestTx) requireDependenciesAccepted(dependsOn []string) ([]domain.Ca
 		if !ok {
 			return nil, &domain.Error{Code: "not_found", Message: "request resource not found"}
 		}
-		if !cardAcceptanceValid(depID, cards, memo, visiting) {
+		if !cardAcceptanceValidForProtocol(t.request.ProtocolVersion, depID, cards, memo, visiting) {
 			return nil, domain.Conflict("unaccepted dependency")
 		}
 		accepted = append(accepted, domain.CardDependencyAcceptance{
@@ -338,7 +424,7 @@ func (t *requestTx) planAcceptCandidateTipVerificationTx(target domain.RequestCa
 	projected := make([]domain.VerifiedCard, 0, len(cards))
 	for _, c := range cards {
 		cur := byID[c.ID]
-		if !cardAcceptanceValid(cur.ID, byID, memo, visiting) {
+		if !cardAcceptanceValidForProtocol(t.request.ProtocolVersion, cur.ID, byID, memo, visiting) {
 			return false, nil, nil
 		}
 		projected = append(projected, domain.VerifiedCard{
@@ -355,6 +441,16 @@ func (t *requestTx) planAcceptCandidateTipVerificationTx(target domain.RequestCa
 
 func (t *requestTx) rejectPausedReviewReworkTx(in RequestInput) error {
 	if in.ReviewAction != domain.CardReviewActionRework {
+		return nil
+	}
+	if t.request.UsesTaskResult() {
+		pause, err := loadActiveCardReviewPauseTx(t.ctx, t.tx, t.CardID)
+		if err != nil {
+			return err
+		}
+		if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
+			return domain.Conflict("card review is paused; switch to local_rework or clear pause before requesting rework")
+		}
 		return nil
 	}
 	paused, mode, err := hasActiveReviewPauseTx(t.ctx, t.tx, t.RequestID)
@@ -384,6 +480,68 @@ func (t *requestTx) applyMoveReviewFlowPostEffectsTx(c domain.RequestCard, in Re
 	return nil
 }
 
+func (t *requestTx) applyTaskResultMoveEffectsTx(c *domain.RequestCard, in RequestInput, action string, policy *ReviewPolicy) (*domain.CardResultState, error) {
+	if !t.request.UsesTaskResult() {
+		return nil, nil
+	}
+	switch action {
+	case domain.CardTransitionActionSubmit, domain.CardTransitionActionResubmit:
+		if c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
+			if _, resErr := recordSubmittedArtifactCardResultTx(t, *c, in.ArtifactContent, in.ArtifactMediaType, in.Reason, in.Evidence); resErr != nil {
+				return nil, resErr
+			}
+			return nil, nil
+		}
+		if c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindGit {
+			cardWS, hasCardWS, wsErr := loadCardWorkspace(t.ctx, t.tx, c.ID)
+			if wsErr != nil {
+				return nil, wsErr
+			}
+			if !hasCardWS || cardWS.State != RequestWorkspaceReady {
+				return nil, domain.Conflict("card workspace is not ready")
+			}
+			createdRes, resErr := recordSubmittedGitCardResultTx(t, *c, cardWS, c.Revision, in.Reason, in.Evidence)
+			if resErr != nil {
+				return nil, resErr
+			}
+			if err := t.maybeEmitCardReviewCandidateReadyTx(*c, createdRes, policy); err != nil {
+				return nil, err
+			}
+		}
+	case domain.CardTransitionActionAccept:
+		_, st, accErr := acceptTaskResultCardTx(t, c, in)
+		if accErr != nil {
+			return nil, accErr
+		}
+		return &st, nil
+	case domain.CardTransitionActionRework:
+		if c.State == "done" || c.State == "pull_request" {
+			c.State = "review"
+		}
+		if err := updateTaskResultCardStateAfterReworkOrInvalidationTx(t.ctx, t.tx, t.RequestID, c.ID, domain.CardAcceptanceStateReworkRequested, t.now); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func (t *requestTx) attachTaskResultCardProjectionsTx(c *domain.RequestCard, updatedResultState *domain.CardResultState) {
+	if !t.request.UsesTaskResult() {
+		return
+	}
+	if cardWS, hasCardWS, wsErr := loadCardWorkspace(t.ctx, t.tx, c.ID); wsErr == nil && hasCardWS {
+		c.Workspace = domainRequestWorkspace(cardWS, true)
+	}
+	if updatedResultState != nil {
+		c.ResultState = updatedResultState
+		return
+	}
+	if st, hasSt, stErr := loadCardResultStateTx(t.ctx, t.tx, c.ID); stErr == nil && hasSt {
+		cp := st
+		c.ResultState = &cp
+	}
+}
+
 func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard *RequestCommitGuard) (domain.RequestCard, error) {
 	var policy *ReviewPolicy
 	if guard != nil {
@@ -401,8 +559,20 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 	}
 	oldState := c.State
 	wasAccepted := c.HasValidAcceptance()
+	if t.request.UsesTaskResult() {
+		wasAccepted = c.HasValidTaskResultAcceptance()
+	}
+	if in.ReviewAction == domain.CardReviewActionRework {
+		if err := t.checkReworkAndDependentFencesTx(c.ID, wasAccepted); err != nil {
+			return domain.RequestCard{}, err
+		}
+	}
 	action := applyReviewFlowMutation(&c, in, t.Actor, t.now, deps)
 
+	updatedResultState, err := t.applyTaskResultMoveEffectsTx(&c, in, action, policy)
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
 	if err := t.saveReviewFlowMove(c, action); err != nil {
 		return domain.RequestCard{}, err
 	}
@@ -424,6 +594,7 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 	if err := t.applyMoveReviewFlowPostEffectsTx(c, in, action, wasAccepted, directBlockEventID, guard, policy); err != nil {
 		return domain.RequestCard{}, err
 	}
+	t.attachTaskResultCardProjectionsTx(&c, updatedResultState)
 	return c, nil
 }
 
@@ -513,6 +684,84 @@ func applyReviewFlowMutation(
 	}
 }
 
+func (t *requestTx) checkDependentCardReworkFenceTx(id string) error {
+	if t.request.UsesTaskResult() {
+		if err := t.checkCardActiveWorkflowFencesTx(id); err != nil {
+			return domain.Conflict("dependent card has active workflow work in progress; wait before invalidating upstream: " + err.Error())
+		}
+		if unresolved, err := hasUnresolvedCardDeliveryTx(t.ctx, t.tx, id); err != nil {
+			return err
+		} else if unresolved {
+			return domain.Conflict("dependent card has an active or unresolved external delivery; resolve it before invalidating upstream")
+		}
+		return nil
+	}
+	if open, err := hasOpenCandidateCommitIntentForCardTx(t.ctx, t.tx, t.RequestID, id); err != nil {
+		return err
+	} else if open {
+		return domain.Conflict("dependent card has an open candidate commit submission pending finalization")
+	}
+	return nil
+}
+
+func (t *requestTx) checkReworkAndDependentFencesTx(rootCardID string, wasAccepted bool) error {
+	if open, err := hasOpenCandidateCommitIntentForCardTx(t.ctx, t.tx, t.RequestID, rootCardID); err != nil {
+		return err
+	} else if open {
+		return domain.Conflict("card has an open candidate commit submission pending finalization")
+	}
+	if t.request.UsesTaskResult() {
+		if unresolved, err := hasUnresolvedCardDeliveryTx(t.ctx, t.tx, rootCardID); err != nil {
+			return err
+		} else if unresolved {
+			return domain.Conflict("card has an active or unresolved external delivery; resolve it before requesting rework")
+		}
+	}
+	if !wasAccepted {
+		return nil
+	}
+	cards, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	dependents := make(map[string][]string, len(cards))
+	for id, card := range cards {
+		for _, depID := range card.DependsOn {
+			dependents[depID] = append(dependents[depID], id)
+		}
+	}
+	visited := map[string]bool{rootCardID: true}
+	queue := append([]string{}, dependents[rootCardID]...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if visited[id] {
+			continue
+		}
+		visited[id] = true
+		queue = append(queue, dependents[id]...)
+		card := cards[id]
+		if card.State == "planned" || (card.State == "done" && !t.request.UsesTaskResult()) {
+			continue
+		}
+		if err := t.checkDependentCardReworkFenceTx(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) markDependentResultStateReverifyTx(cardID string) error {
+	if !t.request.UsesTaskResult() {
+		return nil
+	}
+	st, hasSt, stErr := loadCardResultStateTx(t.ctx, t.tx, cardID)
+	if stErr != nil || !hasSt || st.LatestResultVersion == 0 {
+		return stErr
+	}
+	return updateTaskResultCardStateAfterReworkOrInvalidationTx(t.ctx, t.tx, t.RequestID, cardID, domain.CardAcceptanceStateReverifyRequired, t.now)
+}
+
 func (t *requestTx) invalidateDependentCardsTx(rootCardID string) error {
 	cards, err := t.loadRequestCardsMap()
 	if err != nil {
@@ -541,21 +790,28 @@ func (t *requestTx) invalidateDependentCardsTx(rootCardID string) error {
 		queue = append(queue, dependents[id]...)
 
 		card := cards[id]
-		if card.State == "planned" || card.State == "done" {
+		if card.State == "planned" || (card.State == "done" && !t.request.UsesTaskResult()) {
 			continue
 		}
+		oldDepState := card.State
 		card.Version++
 		card.Acceptance = nil
+		if t.request.UsesTaskResult() && (card.State == "done" || card.State == "pull_request") {
+			card.State = "review"
+		}
 		if domain.CardReviewStage(card.State) && card.ReviewStatus != domain.CardReviewStatusReworkRequested {
 			card.ReviewStatus = domain.CardReviewStatusReverifyRequired
 		}
 		if err := t.write("UPDATE request_cards SET record=? WHERE id=?", card, card.ID); err != nil {
 			return err
 		}
+		if err := t.markDependentResultStateReverifyTx(card.ID); err != nil {
+			return err
+		}
 		change := domain.CardTransition{
 			RequestID: t.RequestID,
 			CardID:    card.ID,
-			From:      card.State,
+			From:      oldDepState,
 			To:        card.State,
 			Action:    domain.CardTransitionActionDependencyInvalidated,
 			Revision:  card.Revision,
@@ -569,6 +825,33 @@ func (t *requestTx) invalidateDependentCardsTx(rootCardID string) error {
 		}
 	}
 	return nil
+}
+
+func evaluateTaskResultReadyCardsTx(ctx context.Context, tx *sql.Tx, requestID string, rawCards []domain.RequestCard) ([]domain.VerifiedCard, []string, bool, error) {
+	states, err := loadCardResultStatesByRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	cards := make([]domain.VerifiedCard, 0, len(rawCards))
+	titles := make([]string, 0, len(rawCards))
+	byID := make(map[string]domain.RequestCard, len(rawCards))
+	for _, c := range rawCards {
+		byID[c.ID] = c
+		cards = append(cards, domain.VerifiedCard{CardID: c.ID, Version: c.Version, Revision: c.Revision})
+		titles = append(titles, c.Title)
+	}
+	if len(rawCards) == 0 {
+		return cards, titles, false, nil
+	}
+	memo := make(map[string]bool, len(rawCards))
+	visiting := make(map[string]bool, len(rawCards))
+	for _, c := range rawCards {
+		st, hasSt := states[c.ID]
+		if !cardDeliverySatisfiedForClose(c, st, hasSt) || !cardAcceptanceValidForProtocol(domain.RequestProtocolTaskResult, c.ID, byID, memo, visiting) {
+			return cards, titles, false, nil
+		}
+	}
+	return cards, titles, true, nil
 }
 
 func loadReadyCandidateCardsTx(ctx context.Context, tx *sql.Tx, requestID, protocolVersion string) ([]domain.VerifiedCard, []string, bool, error) {
@@ -597,6 +880,9 @@ func loadReadyCandidateCardsTx(ctx context.Context, tx *sql.Tx, requestID, proto
 		return nil, nil, false, err
 	}
 
+	if domain.ProtocolUsesTaskResult(protocolVersion) {
+		return evaluateTaskResultReadyCardsTx(ctx, tx, requestID, rawCards)
+	}
 	cards := make([]domain.VerifiedCard, 0, len(rawCards))
 	titles := make([]string, 0, len(rawCards))
 	if protocolVersion == domain.RequestProtocolReviewFlow {
@@ -612,7 +898,7 @@ func loadReadyCandidateCardsTx(ctx context.Context, tx *sql.Tx, requestID, proto
 		memo := make(map[string]bool, len(rawCards))
 		visiting := make(map[string]bool, len(rawCards))
 		for _, c := range rawCards {
-			if !cardAcceptanceValid(c.ID, byID, memo, visiting) {
+			if !cardAcceptanceValidForProtocol(protocolVersion, c.ID, byID, memo, visiting) {
 				return cards, titles, false, nil
 			}
 		}

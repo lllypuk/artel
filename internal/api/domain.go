@@ -256,7 +256,7 @@ func commandFields(c *app.Command) map[string]any {
 	allowed := map[string]any{}
 	switch c.Action {
 	case app.CreateProject:
-		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "acceptance_checks": &c.AcceptanceChecks}
+		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "workspace_mode": &c.WorkspaceMode, "acceptance_checks": &c.AcceptanceChecks}
 	case app.EditProject:
 		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "acceptance_checks": &c.AcceptanceChecks, "archived": &c.Archived, "expected_version": &c.ExpectedVersion}
 	}

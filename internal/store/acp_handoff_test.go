@@ -130,7 +130,7 @@ func seedHandoffV37Fixture(t *testing.T, path string) handoffV37Fixture {
 	pBlocked := mustCreateProject(t, s, "handoff-blocked")
 
 	createKey := uuid.NewV4().String()
-	createIn := RequestInput{ProjectID: pActive.ID, Goal: "active v37 request"}
+	createIn := RequestInput{ProjectID: pActive.ID, Goal: "active v37 request", ProtocolVersion: domain.RequestProtocolReviewFlow}
 	createRes, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, createKey, createIn)
 	handoffNoErr(t, err)
 	var reqActive domain.Request

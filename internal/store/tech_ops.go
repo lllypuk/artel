@@ -150,6 +150,18 @@ func hasActiveTechOpTx(ctx context.Context, tx *sql.Tx, requestID string) (bool,
 	return exists, err
 }
 
+func hasActiveTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardID string) (bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return false, err
+	}
+	var exists bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM request_tech_ops WHERE request_id=? AND card_id=? AND status IN ('queued','running')
+)`, requestID, cardID).Scan(&exists)
+	return exists, err
+}
+
 // countConsumedCandidateReviewRoundsTx returns how many review budget rounds
 // have been consumed by launched candidate_review tech ops on requestID.
 // Pre-spawn unavailable ops have budget_consumed=0 and never spend a round.
@@ -532,7 +544,29 @@ func hasProjectDeliveryCheckBindingTx(ctx context.Context, tx *sql.Tx, projectID
 	return strings.TrimSpace(chkName) != "", nil
 }
 
-func checkTechOpActiveWorkflowFencesTx(t *requestTx, allowOwnedBlockParticipant string) error {
+func checkTechOpActiveWorkflowFencesTx(t *requestTx, cardID, allowOwnedBlockParticipant string) error {
+	if t.request.UsesTaskResult() {
+		if err := t.checkCardActiveWorkflowFencesTx(cardID); err != nil {
+			return err
+		}
+		if pause, err := loadActiveCardReviewPauseTx(t.ctx, t.tx, cardID); err != nil {
+			return err
+		} else if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
+			return domain.Conflict("card review is paused (mode=paused); resume or switch to local_rework before queuing technical operations")
+		}
+		if allowOwnedBlockParticipant != cardID {
+			var cardBlocked bool
+			if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked'
+)`, t.RequestID, cardID).Scan(&cardBlocked); err != nil {
+				return err
+			}
+			if cardBlocked {
+				return domain.Conflict("card has an active block requiring recovery before queuing a technical operation")
+			}
+		}
+		return nil
+	}
 	if openIntent, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
 		return err
 	} else if openIntent {
@@ -591,6 +625,27 @@ func checkTechOpAssignmentFencesTx(t *requestTx, allowOwnedBlockParticipant stri
 	return nil
 }
 
+func requireTechOpWorkspaceReadyTx(t *requestTx, cardID string) error {
+	if t.request.UsesTaskResult() {
+		ws, hasWS, err := loadCardWorkspace(t.ctx, t.tx, cardID)
+		if err != nil {
+			return err
+		}
+		if !hasWS || ws.State != RequestWorkspaceReady {
+			return domain.Conflict("card workspace is not ready")
+		}
+		return nil
+	}
+	ws, hasWS, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if !hasWS || ws.State != RequestWorkspaceReady {
+		return domain.Conflict("request workspace is not ready")
+	}
+	return nil
+}
+
 func validateTechOpCreationPreconditionsTx(
 	t *requestTx,
 	cardID string,
@@ -622,19 +677,18 @@ func validateTechOpCreationPreconditionsTx(
 	if t.request.PlanApprovalPending() {
 		return domain.RequestCard{}, domain.Conflict("request plan approval is required before implementation")
 	}
-	if err := checkTechOpActiveWorkflowFencesTx(t, allowOwnedBlockParticipant); err != nil {
+	if err := checkTechOpActiveWorkflowFencesTx(t, cardID, allowOwnedBlockParticipant); err != nil {
 		return domain.RequestCard{}, err
 	}
-	ws, hasWS, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
-	if err != nil {
+	if err := requireTechOpWorkspaceReadyTx(t, cardID); err != nil {
 		return domain.RequestCard{}, err
-	}
-	if !hasWS || ws.State != RequestWorkspaceReady {
-		return domain.RequestCard{}, domain.Conflict("request workspace is not ready")
 	}
 	card, err := t.card(cardID)
 	if err != nil {
 		return domain.RequestCard{}, err
+	}
+	if t.request.UsesTaskResult() && (card.State == "done" || card.State == "pull_request") {
+		return domain.RequestCard{}, domain.Conflict("technical operations require an active unaccepted card")
 	}
 	if card.Version != expectedVersion {
 		return domain.RequestCard{}, domain.Conflict("card version mismatch")
@@ -642,7 +696,7 @@ func validateTechOpCreationPreconditionsTx(
 	if card.Revision != revision {
 		return domain.RequestCard{}, domain.Conflict("card revision mismatch")
 	}
-	if err := validateTechOpPolicyTx(t, kind, profileName, policy); err != nil {
+	if err := validateTechOpPolicyTx(t, cardID, kind, profileName, policy); err != nil {
 		return domain.RequestCard{}, err
 	}
 	return card, nil
@@ -667,7 +721,7 @@ func validateTechOpProfileName(kind domain.TechOpKind, profileName string) error
 	return nil
 }
 
-func validateTechOpPolicyTx(t *requestTx, kind domain.TechOpKind, profileName string, policy TechOpPolicy) error {
+func validateTechOpPolicyTx(t *requestTx, cardID string, kind domain.TechOpKind, profileName string, policy TechOpPolicy) error {
 	if kind == domain.TechOpKindCandidateCheck {
 		if policy.CheckUnavailable {
 			return domain.Conflict("trusted delivery_checks worker is not configured for project")
@@ -684,6 +738,20 @@ func validateTechOpPolicyTx(t *requestTx, kind domain.TechOpKind, profileName st
 		return domain.Conflict("trusted revmux review worker is not configured for project")
 	}
 	policy = normalizeTechOpPolicy(policy)
+	if t.request.UsesTaskResult() {
+		used, err := countCardUsedReviewRoundsTx(t.ctx, t.tx, t.RequestID, cardID)
+		if err != nil {
+			return err
+		}
+		effectiveMax, err := effectiveCardReviewMaxRoundsTx(t.ctx, t.tx, cardID, policy.MaxReviewRounds)
+		if err != nil {
+			return err
+		}
+		if used >= effectiveMax {
+			return domain.Conflict("card review round limit reached")
+		}
+		return nil
+	}
 	used, err := countUsedReviewRoundsTx(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return err
@@ -721,6 +789,7 @@ func countUsedReviewRoundsTx(ctx context.Context, tx *sql.Tx, requestID string) 
 type TechOpPreflight struct {
 	Replay         *Result
 	NeedsTipVerify bool
+	CardID         string
 	Revision       string
 }
 
@@ -773,6 +842,7 @@ func (s *Store) PreflightCreateRequestTechOp(
 	}
 	return TechOpPreflight{
 		NeedsTipVerify: in.Kind == domain.TechOpKindCandidateReview,
+		CardID:         in.CardID,
 		Revision:       in.Revision,
 	}, nil
 }
@@ -821,6 +891,7 @@ func (s *Store) PreflightRetryRequestTechOp(
 	}
 	return TechOpPreflight{
 		NeedsTipVerify: prev.Kind == domain.TechOpKindCandidateReview,
+		CardID:         prev.CardID,
 		Revision:       prev.Revision,
 	}, nil
 }
@@ -1282,6 +1353,60 @@ func (s *Store) ReconcileUnservicedTechOps(ctx context.Context, servicedChecks, 
 	return tx.Commit()
 }
 
+func loadTechOpWorkspaceAndBudgetTx(ctx context.Context, tx *sql.Tx, req domain.Request, op domain.RequestTechOp, maxRounds int) (RequestWorkspace, bool, int, int, error) {
+	var ws RequestWorkspace
+	var hasWS bool
+	var err error
+	if req.UsesTaskResult() {
+		ws, hasWS, err = loadCardWorkspace(ctx, tx, op.CardID)
+	} else {
+		ws, hasWS, err = loadRequestWorkspace(ctx, tx, req.ID)
+	}
+	if err != nil || !hasWS || ws.State != RequestWorkspaceReady {
+		return RequestWorkspace{}, false, 0, 0, err
+	}
+	var usedRounds int
+	if req.UsesTaskResult() {
+		usedRounds, err = countCardUsedReviewRoundsTx(ctx, tx, req.ID, op.CardID)
+	} else {
+		usedRounds, err = countUsedReviewRoundsTx(ctx, tx, req.ID)
+	}
+	if err != nil {
+		return RequestWorkspace{}, false, 0, 0, err
+	}
+	effectiveMax := normalizeReviewMaxRounds(maxRounds)
+	if op.Kind == domain.TechOpKindCandidateReview {
+		if req.UsesTaskResult() {
+			effectiveMax, err = effectiveCardReviewMaxRoundsTx(ctx, tx, op.CardID, maxRounds)
+		} else {
+			effectiveMax, err = effectiveReviewMaxRoundsTx(ctx, tx, req.ID, maxRounds)
+		}
+		if err != nil {
+			return RequestWorkspace{}, false, 0, 0, err
+		}
+	}
+	return ws, true, usedRounds, effectiveMax, nil
+}
+
+func stopExhaustedCandidateReviewOpTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, req domain.Request, op domain.RequestTechOp, effectiveMax int, nowStr string) error {
+	summary := fmt.Sprintf("candidate_review stopped before launch: shared review round limit (%d) reached", effectiveMax)
+	if req.UsesTaskResult() {
+		summary = fmt.Sprintf("candidate_review stopped before launch: card %s review round limit (%d) reached", op.CardID, effectiveMax)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status='unavailable', claim='', budget_consumed=0, error_code='review_round_limit_reached', summary=?, finished_at=?, updated_at=?
+ WHERE id=? AND status='queued'`, summary, nowStr, nowStr, op.ID); err != nil {
+		return err
+	}
+	op.Status = domain.TechOpStatusUnavailable
+	op.ErrorCode = "review_round_limit_reached"
+	op.Summary = summary
+	if err := postReviewOwnerNotice(ctx, tx, req.ID, nowStr, summary); err != nil {
+		return err
+	}
+	return blockTechOpParticipantTx(ctx, tx, clients, req, op, summary, nowStr)
+}
+
 func claimTechOpCandidateTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1294,10 +1419,6 @@ func claimTechOpCandidateTx(
 	if err != nil || !found || op.Status != domain.TechOpStatusQueued {
 		return nil, false, err
 	}
-	ws, hasWS, err := loadRequestWorkspace(ctx, tx, reqID)
-	if err != nil || !hasWS || ws.State != RequestWorkspaceReady {
-		return nil, false, err
-	}
 	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", reqID))
 	if err != nil {
 		return nil, false, err
@@ -1305,36 +1426,16 @@ func claimTechOpCandidateTx(
 	if req.State != "in_progress" {
 		return nil, false, nil
 	}
-	usedRounds, err := countUsedReviewRoundsTx(ctx, tx, reqID)
-	if err != nil {
+	ws, ready, usedRounds, effectiveMax, err := loadTechOpWorkspaceAndBudgetTx(ctx, tx, req, op, maxRounds)
+	if err != nil || !ready {
 		return nil, false, err
 	}
 	nowStr := now.UTC().Format(time.RFC3339Nano)
-	effectiveMax := normalizeReviewMaxRounds(maxRounds)
-	if op.Kind == domain.TechOpKindCandidateReview {
-		var effErr error
-		effectiveMax, effErr = effectiveReviewMaxRoundsTx(ctx, tx, reqID, maxRounds)
-		if effErr != nil {
-			return nil, false, effErr
+	if op.Kind == domain.TechOpKindCandidateReview && usedRounds >= effectiveMax {
+		if err := stopExhaustedCandidateReviewOpTx(ctx, tx, clients, req, op, effectiveMax, nowStr); err != nil {
+			return nil, false, err
 		}
-		if usedRounds >= effectiveMax {
-			summary := fmt.Sprintf("candidate_review stopped before launch: shared review round limit (%d) reached", effectiveMax)
-			if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
- SET status='unavailable', claim='', budget_consumed=0, error_code='review_round_limit_reached', summary=?, finished_at=?, updated_at=?
- WHERE id=? AND status='queued'`, summary, nowStr, nowStr, op.ID); err != nil {
-				return nil, false, err
-			}
-			op.Status = domain.TechOpStatusUnavailable
-			op.ErrorCode = "review_round_limit_reached"
-			op.Summary = summary
-			if err := postReviewOwnerNotice(ctx, tx, reqID, nowStr, summary); err != nil {
-				return nil, false, err
-			}
-			if err := blockTechOpParticipantTx(ctx, tx, clients, req, op, summary, nowStr); err != nil {
-				return nil, false, err
-			}
-			return nil, true, nil
-		}
+		return nil, true, nil
 	}
 	claim := uuid.NewV4().String()
 	res, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
@@ -1517,6 +1618,13 @@ func applyTechOpOutcomeTx(
 			return err
 		}
 		if !req.IsDirectMode() {
+			if req.UsesTaskResult() {
+				if pause, pErr := loadActiveCardReviewPauseTx(ctx, tx, card.ID); pErr != nil {
+					return pErr
+				} else if pause != nil && pause.Mode == domain.ReviewPauseModeLocalRework {
+					return nil
+				}
+			}
 			return setCoordinatorReviewAssignment(ctx, tx, req.ID, false)
 		}
 		return nil
@@ -1529,7 +1637,7 @@ func applyTechOpOutcomeTx(
 			}
 			return blockTechOpParticipantTx(ctx, tx, clients, req, op, msg, now)
 		}
-		canRework, limitMsg, err := canAutoReworkAfterTechOpTx(ctx, tx, req.ID, card.ID, op.Kind, policy)
+		canRework, limitMsg, err := canAutoReworkAfterTechOpTx(ctx, tx, req, card.ID, op.Kind, policy)
 		if err != nil {
 			return err
 		}
@@ -1568,11 +1676,19 @@ func techOpNoticeRecipient(req domain.Request, cardID string) string {
 func canAutoReworkAfterTechOpTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	requestID, cardID string,
+	req domain.Request,
+	cardID string,
 	kind domain.TechOpKind,
 	policy TechOpPolicy,
 ) (bool, string, error) {
-	if paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID); err != nil {
+	requestID := req.ID
+	if req.UsesTaskResult() {
+		if pause, err := loadActiveCardReviewPauseTx(ctx, tx, cardID); err != nil {
+			return false, "", err
+		} else if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
+			return false, "card review is paused (mode=paused)", nil
+		}
+	} else if paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID); err != nil {
 		return false, "", err
 	} else if paused && mode == domain.ReviewPauseModePaused {
 		return false, "request review is paused (mode=paused)", nil
@@ -1586,6 +1702,20 @@ func canAutoReworkAfterTechOpTx(
 		return false, fmt.Sprintf("automatic rework limit (%d) reached for %s", policy.MaxAutoReworkAttempts, kind), nil
 	}
 	if kind == domain.TechOpKindCandidateReview {
+		if req.UsesTaskResult() {
+			used, err := countCardUsedReviewRoundsTx(ctx, tx, requestID, cardID)
+			if err != nil {
+				return false, "", err
+			}
+			effectiveMax, err := effectiveCardReviewMaxRoundsTx(ctx, tx, cardID, policy.MaxReviewRounds)
+			if err != nil {
+				return false, "", err
+			}
+			if used >= effectiveMax {
+				return false, fmt.Sprintf("card review round limit (%d) reached", effectiveMax), nil
+			}
+			return true, "", nil
+		}
 		used, err := countUsedReviewRoundsTx(ctx, tx, requestID)
 		if err != nil {
 			return false, "", err
@@ -1727,8 +1857,12 @@ func blockTechOpParticipantTx(
 	reason, now string,
 ) error {
 	participant := domain.Coordinator
-	if req.IsDirectMode() {
+	evCardID := ""
+	if req.IsDirectMode() || req.UsesTaskResult() {
 		participant = op.CardID
+	}
+	if req.UsesTaskResult() {
+		evCardID = op.CardID
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
  ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, participant); err != nil {
@@ -1744,6 +1878,7 @@ func blockTechOpParticipantTx(
 		RequestID:   req.ID,
 		ProjectID:   req.ProjectID,
 		OccurredAt:  now,
+		CardID:      evCardID,
 		BlockSource: domain.RequestBlockSourceACP,
 		Participant: participant,
 	}

@@ -547,6 +547,8 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         )
 
     def req_cli(self, command, *args):
+        if command == "create" and "--protocol" not in args and "--execution-mode" not in args:
+            args = (*args, "--protocol", "review_flow_v1")
         out = subprocess.check_output(
             [BIN / "artelctl", "requests", command, "--endpoint", self.proxy.endpoint, "--token-file", self.token, *args],
             env=self.env,

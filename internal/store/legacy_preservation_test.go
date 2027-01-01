@@ -292,6 +292,7 @@ func seedLegacyUnfinishedDeliveryFixture(t *testing.T, s *Store, now time.Time) 
 	doneRes, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
 		ProjectID:        p.ID,
 		Goal:             "Legacy done request in assembling MR + unknown DG",
+		ProtocolVersion:  domain.RequestProtocolReviewFlow,
 		FlowTargetBranch: "main",
 	})
 	if err != nil {

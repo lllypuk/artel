@@ -430,6 +430,8 @@ class SimpleSSEProxy:
                         pass
 
 def run_cli(env, args, expect_rc=0):
+    if len(args) >= 2 and args[0] == "requests" and args[1] == "create" and "--protocol" not in args and "--execution-mode" not in args:
+        args = [*args, "--protocol", "review_flow_v1"]
     proc = subprocess.run(
         [str(BIN / "artelctl"), *args],
         env=env,

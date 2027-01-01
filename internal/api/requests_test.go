@@ -92,11 +92,12 @@ func privateDBPath(t *testing.T) string {
 }
 
 type workAPI struct {
-	t             *testing.T
-	store         *store.Store
-	handler       http.Handler
-	project, path string
-	owner         app.RequestCredential
+	t                  *testing.T
+	store              *store.Store
+	handler            http.Handler
+	project, path      string
+	owner              app.RequestCredential
+	useDefaultProtocol bool
 }
 
 func protectWorkFixture(t *testing.T, s *store.Store, token, host string, handler http.Handler) http.Handler {
@@ -131,6 +132,28 @@ func (f *workAPI) call(who app.RequestCredential, method, path, key string, body
 	f.t.Helper()
 	var rawBody string
 	if body != nil {
+		if !f.useDefaultProtocol && method == "POST" && path == "/acp/v1/requests" && status == http.StatusOK {
+			switch m := body.(type) {
+			case map[string]string:
+				if m["protocol_version"] == "" && m["execution_mode"] != domain.ExecutionModeDirect {
+					cp := make(map[string]string, len(m)+1)
+					for k, v := range m {
+						cp[k] = v
+					}
+					cp["protocol_version"] = domain.RequestProtocolReviewFlow
+					body = cp
+				}
+			case map[string]any:
+				if _, ok := m["protocol_version"]; !ok && m["execution_mode"] != domain.ExecutionModeDirect {
+					cp := make(map[string]any, len(m)+1)
+					for k, v := range m {
+						cp[k] = v
+					}
+					cp["protocol_version"] = domain.RequestProtocolReviewFlow
+					body = cp
+				}
+			}
+		}
 		data, err := json.Marshal(body)
 		if err != nil {
 			f.t.Fatal(err)
@@ -714,7 +737,7 @@ func TestRequestReviewHTTPContractVisibilityAndBoundaries(t *testing.T) {
 
 func createHTTPRequestAndVerifyReviewVisibility(t *testing.T, f *workAPI, baseSHA string) (domain.Request, string, string) {
 	t.Helper()
-	createBody := `{"project_id":"` + f.project + `","goal":"Review visibility & HTTP lifecycle"}`
+	createBody := `{"project_id":"` + f.project + `","goal":"Review visibility & HTTP lifecycle","protocol_version":"review_flow_v1"}`
 	createKey := uuid.NewV4().String()
 	rOpen := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", createKey, map[string]string{
 		"project_id": f.project, "goal": "Review visibility & HTTP lifecycle",

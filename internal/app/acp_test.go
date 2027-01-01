@@ -236,7 +236,7 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 		w.Config.TurnTimeoutSeconds = 2
 	}
 	action := store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}
-	created, err := f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "write a verified local fixture"})
+	created, err := f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "write a verified local fixture", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func checkSetupDeadline(t *testing.T, f *fixture, p domain.Project, wtDir string
 		t.Fatalf("expected setup timeout turn, got %+v %v", turns, err)
 	}
 	action.Action, action.RequestID = "create", ""
-	created2, err := f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "serve another request after the timeout"})
+	created2, err := f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "serve another request after the timeout", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +486,7 @@ func TestACPWorkerPersistsNonduplicatedUsageAndSafeMetadata(t *testing.T) {
 			t.Error(e)
 		}
 	})
-	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "verify reported usage"})
+	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "verify reported usage", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func testACPWorkerActivity(t *testing.T, cli, scenario string) {
 		}
 	})
 	created, err := f.s.MutateRequest(ctx, store.RequestTarget{Actor: domain.RequestOwner, Action: "create"},
-		uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "Activity worker fixture"})
+		uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "Activity worker fixture", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +686,7 @@ func TestACPWorkerBlocksLostOrUnsafeWorkspaceWithoutBlockingPeerRequest(t *testi
 		res, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 			Actor:  domain.RequestOwner,
 			Action: "create",
-		}, uuid.NewV4().String(), store.RequestInput{ProjectID: projID, Goal: goal})
+		}, uuid.NewV4().String(), store.RequestInput{ProjectID: projID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -749,7 +749,7 @@ func TestACPWorkerReusesDirectStartBindingWithoutRepinning(t *testing.T) {
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor:  domain.RequestOwner,
 		Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "reuse direct start pin"})
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "reuse direct start pin", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -865,7 +865,7 @@ func TestACPWorkerTransientSetupRecoveryBothRolesAndStaleGrantRejection(t *testi
 
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "recover setup for coordinator and developer"})
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "recover setup for coordinator and developer", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -907,7 +907,7 @@ func TestACPWorkerPostPromptTimeoutNeverRetries(t *testing.T) {
 
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "post-prompt timeout must never retry"})
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "post-prompt timeout must never retry", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -960,7 +960,7 @@ func TestACPWorkerEarlyNonTempFailExitBlocksImmediately(t *testing.T) {
 
 			created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 				Actor: domain.RequestOwner, Action: "create",
-			}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "early permanent exit must block immediately"})
+			}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "early permanent exit must block immediately", ProtocolVersion: domain.RequestProtocolReviewFlow})
 			if err != nil {
 				t.Fatal(err)
 			}

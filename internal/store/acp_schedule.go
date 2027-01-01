@@ -82,6 +82,31 @@ const (
  AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))
  AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents req_ci WHERE req_ci.request_id=r.id AND req_ci.status IN ('submitted','prepared'))`
 
+	// acpAssignmentNoActiveExecutor fences legacy/review_flow_v1 across the
+	// entire request while allowing task_result_v1 independent cards to run
+	// concurrently on isolated card_workspaces without colliding on one card.
+	acpAssignmentNoActiveExecutor = `(
+ (NOT (` + requestUsesTaskResultSQL + `) AND ` + requestNoActiveExecutor + `)
+ OR
+ (` + requestUsesTaskResultSQL + `
+  AND NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')
+  AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments req_busy WHERE req_busy.request_id=r.id AND req_busy.participant=a.participant AND req_busy.phase IN ('setup','running'))
+  AND (a.participant='coordinator' OR (
+   NOT EXISTS (SELECT 1 FROM card_reviews cr_busy WHERE cr_busy.card_id=a.participant AND cr_busy.state='running')
+   AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac_busy WHERE cac_busy.card_id=a.participant AND cac_busy.state='running')
+   AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto_busy WHERE cto_busy.request_id=r.id AND cto_busy.card_id=a.participant AND cto_busy.status='running')
+   AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci_busy WHERE cci_busy.request_id=r.id AND cci_busy.card_id=a.participant AND cci_busy.status IN ('submitted','prepared'))
+  ))
+ )
+)`
+
+	// cardUnitNoActiveExecutor fences per-card background work (card_reviews,
+	// card_acceptance_runs, task_result_v1 tech_ops) strictly against the same
+	// card_id and request-level reviews/research so independent cards never block each other.
+	cardUnitNoActiveExecutorPrefix = `NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')
+ AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))`
+
 	// projectActiveSlotsCount is used by the legacy single-slot ClaimACPWithProfile
 	// and ClaimReview wrappers (limit=1), where (projectActive + rootActive) < 1
 	// is equivalent to projectActive == 0 AND rootActive == 0.
@@ -98,11 +123,23 @@ const (
    WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running'
     AND ` + requestSupportedProtocolSQL + `)
   +
+  (SELECT count(*) FROM card_reviews crbusy
+   JOIN acp_request_queue bq ON bq.request_id=crbusy.request_id
+   JOIN work_requests r ON r.id=crbusy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND crbusy.state='running'
+    AND ` + requestUsesTaskResultSQL + `)
+  +
   (SELECT count(*) FROM request_acceptance_runs acbusy
    JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id
    JOIN work_requests r ON r.id=acbusy.request_id
    WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND acbusy.state='running'
     AND ` + requestSupportedProtocolSQL + `)
+  +
+  (SELECT count(*) FROM card_acceptance_runs cacbusy
+   JOIN acp_request_queue bq ON bq.request_id=cacbusy.request_id
+   JOIN work_requests r ON r.id=cacbusy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND cacbusy.state='running'
+    AND ` + requestUsesTaskResultSQL + `)
   +
   (SELECT count(*) FROM request_tech_ops tobusy
    JOIN acp_request_queue bq ON bq.request_id=tobusy.request_id
@@ -298,6 +335,26 @@ func listUnpinnedOtherProjectWorkspacesTx(
   AND `+requestSupportedProtocolSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
  UNION ALL
+ SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
+ FROM card_reviews crbusy
+ JOIN acp_request_queue bq ON bq.request_id=crbusy.request_id
+ JOIN work_requests r ON r.id=crbusy.request_id
+ LEFT JOIN card_workspaces cw ON cw.card_id=crbusy.card_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=crbusy.request_id
+ WHERE bq.project_id!=? AND crbusy.state='running'
+  AND `+requestUsesTaskResultSQL+`
+  AND COALESCE(cw.repo_common_dir, rw.repo_common_dir, '') = ''
+ UNION ALL
+ SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
+ FROM card_acceptance_runs cacbusy
+ JOIN acp_request_queue bq ON bq.request_id=cacbusy.request_id
+ JOIN work_requests r ON r.id=cacbusy.request_id
+ LEFT JOIN card_workspaces cw ON cw.card_id=cacbusy.card_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=cacbusy.request_id
+ WHERE bq.project_id!=? AND cacbusy.state='running'
+  AND `+requestUsesTaskResultSQL+`
+  AND COALESCE(cw.repo_common_dir, rw.repo_common_dir, '') = ''
+ UNION ALL
  SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, 1 AS is_active
  FROM background_operations obusy
  WHERE obusy.project_id!=? AND obusy.state IN ('setup','running')
@@ -306,7 +363,7 @@ func listUnpinnedOtherProjectWorkspacesTx(
   AND COALESCE(rw.repo_common_dir, '') = ''
 )
 GROUP BY project_id, workspace`,
-		projectID, projectID, projectID, projectID, projectID)
+		projectID, projectID, projectID, projectID, projectID, projectID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -331,11 +388,12 @@ GROUP BY project_id, workspace`,
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of
-// work (a pending revmux review, a queued acceptance check, a queued request
-// research attempt, or an eligible ACP assignment) for projectID while enforcing
-// both the project concurrency limit,
-// the strictest active limit per pinned repository root, and strict
-// single-executor exclusivity per request.
+// work (a pending request or per-card revmux review, a queued request or
+// per-card acceptance check, a queued request research attempt, or an eligible
+// ACP assignment) for projectID while enforcing the project concurrency limit,
+// the strictest active limit per pinned repository root, strict single-executor
+// exclusivity per request under legacy/review_flow_v1, and isolated per-card
+// concurrency (with single-executor exclusivity per card) under task_result_v1.
 func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts ProjectWorkClaimOptions) (*ClaimedProjectWork, error) {
 	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
 	maxRounds := normalizeReviewMaxRounds(opts.ReviewMaxRounds)
@@ -417,11 +475,23 @@ func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (in
    WHERE bq.project_id=? AND rbusy.state='running'
     AND `+requestSupportedProtocolSQL+`)
   +
+  (SELECT count(*) FROM card_reviews crbusy
+   JOIN acp_request_queue bq ON bq.request_id=crbusy.request_id
+   JOIN work_requests r ON r.id=crbusy.request_id
+   WHERE bq.project_id=? AND crbusy.state='running'
+    AND `+requestUsesTaskResultSQL+`)
+  +
   (SELECT count(*) FROM request_acceptance_runs acbusy
    JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id
    JOIN work_requests r ON r.id=acbusy.request_id
    WHERE bq.project_id=? AND acbusy.state='running'
     AND `+requestSupportedProtocolSQL+`)
+  +
+  (SELECT count(*) FROM card_acceptance_runs cacbusy
+   JOIN acp_request_queue bq ON bq.request_id=cacbusy.request_id
+   JOIN work_requests r ON r.id=cacbusy.request_id
+   WHERE bq.project_id=? AND cacbusy.state='running'
+    AND `+requestUsesTaskResultSQL+`)
   +
   (SELECT count(*) FROM request_tech_ops tobusy
    JOIN acp_request_queue bq ON bq.request_id=tobusy.request_id
@@ -430,7 +500,7 @@ func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (in
     AND `+requestSupportedProtocolSQL+`)
   +
   (SELECT count(*) FROM background_operations obusy
-   WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))`, projectID, projectID, projectID, projectID, projectID).Scan(&active)
+   WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))`, projectID, projectID, projectID, projectID, projectID, projectID, projectID).Scan(&active)
 	return active, err
 }
 
@@ -627,6 +697,24 @@ SELECT tobusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '
  WHERE tobusy.status='running'
   AND `+requestSupportedProtocolSQL+`
 UNION ALL
+SELECT crbusy.claim, bq.project_id, bq.workspace, COALESCE(cw.repo_common_dir, rw.repo_common_dir, '')
+ FROM card_reviews crbusy
+ JOIN acp_request_queue bq ON bq.request_id=crbusy.request_id
+ JOIN work_requests r ON r.id=crbusy.request_id
+ LEFT JOIN card_workspaces cw ON cw.card_id=crbusy.card_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=crbusy.request_id
+ WHERE crbusy.state='running'
+  AND `+requestUsesTaskResultSQL+`
+UNION ALL
+SELECT cacbusy.claim, bq.project_id, bq.workspace, COALESCE(cw.repo_common_dir, rw.repo_common_dir, '')
+ FROM card_acceptance_runs cacbusy
+ JOIN acp_request_queue bq ON bq.request_id=cacbusy.request_id
+ JOIN work_requests r ON r.id=cacbusy.request_id
+ LEFT JOIN card_workspaces cw ON cw.card_id=cacbusy.card_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=cacbusy.request_id
+ WHERE cacbusy.state='running'
+  AND `+requestUsesTaskResultSQL+`
+UNION ALL
 SELECT obusy.claim, obusy.project_id, obusy.workspace, ''
  FROM background_operations obusy
  WHERE obusy.state IN ('setup','running')`)
@@ -724,6 +812,40 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND `+requestNoActiveExecutor+`
  UNION
  SELECT q.workspace AS workspace
+ FROM card_reviews cr
+ JOIN work_requests r ON r.id=cr.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestUsesTaskResultSQL+`
+  AND cr.state='pending'
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.participant IN (cr.card_id,'coordinator') AND blocked.phase='blocked')
+  AND `+cardUnitNoActiveExecutorPrefix+`
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments busy WHERE busy.request_id=r.id AND busy.participant=cr.card_id AND busy.phase IN ('setup','running'))
+  AND NOT EXISTS (SELECT 1 FROM card_reviews cr_busy WHERE cr_busy.card_id=cr.card_id AND cr_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac_busy WHERE cac_busy.card_id=cr.card_id AND cac_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto_busy WHERE cto_busy.request_id=r.id AND cto_busy.card_id=cr.card_id AND cto_busy.status='running')
+  AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci_busy WHERE cci_busy.request_id=r.id AND cci_busy.card_id=cr.card_id AND cci_busy.status IN ('submitted','prepared'))
+ UNION
+ SELECT q.workspace AS workspace
+ FROM card_acceptance_runs cac
+ JOIN work_requests r ON r.id=cac.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestUsesTaskResultSQL+`
+  AND cac.state='queued' AND cac.superseded_by=''
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.participant IN (cac.card_id,'coordinator') AND blocked.phase='blocked')
+  AND `+cardUnitNoActiveExecutorPrefix+`
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments busy WHERE busy.request_id=r.id AND busy.participant=cac.card_id AND busy.phase IN ('setup','running'))
+  AND NOT EXISTS (SELECT 1 FROM card_reviews cr_busy WHERE cr_busy.card_id=cac.card_id AND cr_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac_busy WHERE cac_busy.card_id=cac.card_id AND cac_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto_busy WHERE cto_busy.request_id=r.id AND cto_busy.card_id=cac.card_id AND cto_busy.status='running')
+  AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci_busy WHERE cci_busy.request_id=r.id AND cci_busy.card_id=cac.card_id AND cci_busy.status IN ('submitted','prepared'))
+ UNION
+ SELECT q.workspace AS workspace
  FROM request_tech_ops to_q
  JOIN work_requests r ON r.id=to_q.request_id
  JOIN projects p ON p.id=r.project_id
@@ -732,8 +854,20 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND json_extract(r.record,'$.state')='in_progress'
   AND `+requestSupportedProtocolSQL+`
   AND to_q.status='queued'
-  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
-  AND `+requestNoActiveExecutor+`
+  AND (
+   (NOT (`+requestUsesTaskResultSQL+`)
+    AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+    AND `+requestNoActiveExecutor+`)
+   OR
+   (`+requestUsesTaskResultSQL+`
+    AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.participant IN (to_q.card_id,'coordinator') AND blocked.phase='blocked')
+    AND `+cardUnitNoActiveExecutorPrefix+`
+    AND NOT EXISTS (SELECT 1 FROM acp_assignments busy WHERE busy.request_id=r.id AND busy.participant=to_q.card_id AND busy.phase IN ('setup','running'))
+    AND NOT EXISTS (SELECT 1 FROM card_reviews cr_busy WHERE cr_busy.card_id=to_q.card_id AND cr_busy.state='running')
+    AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac_busy WHERE cac_busy.card_id=to_q.card_id AND cac_busy.state='running')
+    AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto_busy WHERE cto_busy.request_id=r.id AND cto_busy.card_id=to_q.card_id AND cto_busy.status='running')
+    AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci_busy WHERE cci_busy.request_id=r.id AND cci_busy.card_id=to_q.card_id AND cci_busy.status IN ('submitted','prepared')))
+  )
  UNION
  SELECT bo.workspace AS workspace
  FROM background_operations bo
@@ -753,8 +887,8 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
  `+eligibleACP+`
   AND a.phase='idle'
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
-  AND `+requestNoActiveExecutor+`
-)`, projectID, projectID, projectID, projectID, projectID, nowMS)
+  AND `+acpAssignmentNoActiveExecutor+`
+)`, projectID, projectID, projectID, projectID, projectID, projectID, projectID, nowMS)
 	if err != nil {
 		return nil, err
 	}
@@ -956,12 +1090,76 @@ func listProjectCandidatesTx(
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
  UNION ALL
+ SELECT 'card_review' AS kind,
+  r.id AS request_id,
+  cr.id AS review_id,
+  cr.card_id AS participant,
+  q.workspace AS workspace,
+  COALESCE((SELECT cw.repo_common_dir FROM card_workspaces cw WHERE cw.card_id=cr.card_id), (SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
+  '' AS session,
+  '' AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
+  0 AS setup_missing_model_retries,
+  q.last_turn AS last_turn,
+  q.served AS served,
+  r.rowid AS req_rowid,
+  1 AS is_coord,
+  1 AS directed,
+  cr.round AS tie_order
+ FROM card_reviews cr
+ JOIN work_requests r ON r.id=cr.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestUsesTaskResultSQL+`
+  AND cr.state='pending'
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.participant IN (cr.card_id,'coordinator') AND blocked.phase='blocked')
+  AND `+cardUnitNoActiveExecutorPrefix+`
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments busy WHERE busy.request_id=r.id AND busy.participant=cr.card_id AND busy.phase IN ('setup','running'))
+  AND NOT EXISTS (SELECT 1 FROM card_reviews cr_busy WHERE cr_busy.card_id=cr.card_id AND cr_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac_busy WHERE cac_busy.card_id=cr.card_id AND cac_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto_busy WHERE cto_busy.request_id=r.id AND cto_busy.card_id=cr.card_id AND cto_busy.status='running')
+  AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci_busy WHERE cci_busy.request_id=r.id AND cci_busy.card_id=cr.card_id AND cci_busy.status IN ('submitted','prepared'))
+ UNION ALL
+ SELECT 'card_acceptance_check' AS kind,
+  r.id AS request_id,
+  cac.id AS review_id,
+  cac.card_id AS participant,
+  q.workspace AS workspace,
+  COALESCE((SELECT cw.repo_common_dir FROM card_workspaces cw WHERE cw.card_id=cac.card_id), (SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
+  '' AS session,
+  '' AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
+  0 AS setup_missing_model_retries,
+  q.last_turn AS last_turn,
+  q.served AS served,
+  r.rowid AS req_rowid,
+  1 AS is_coord,
+  1 AS directed,
+  cac.rowid AS tie_order
+ FROM card_acceptance_runs cac
+ JOIN work_requests r ON r.id=cac.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestUsesTaskResultSQL+`
+  AND cac.state='queued' AND cac.superseded_by=''
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.participant IN (cac.card_id,'coordinator') AND blocked.phase='blocked')
+  AND `+cardUnitNoActiveExecutorPrefix+`
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments busy WHERE busy.request_id=r.id AND busy.participant=cac.card_id AND busy.phase IN ('setup','running'))
+  AND NOT EXISTS (SELECT 1 FROM card_reviews cr_busy WHERE cr_busy.card_id=cac.card_id AND cr_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac_busy WHERE cac_busy.card_id=cac.card_id AND cac_busy.state='running')
+  AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto_busy WHERE cto_busy.request_id=r.id AND cto_busy.card_id=cac.card_id AND cto_busy.status='running')
+  AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci_busy WHERE cci_busy.request_id=r.id AND cci_busy.card_id=cac.card_id AND cci_busy.status IN ('submitted','prepared'))
+ UNION ALL
  SELECT 'tech_op' AS kind,
   r.id AS request_id,
   to_q.id AS review_id,
-  '' AS participant,
+  to_q.card_id AS participant,
   q.workspace AS workspace,
-  COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
+  COALESCE((SELECT cw.repo_common_dir FROM card_workspaces cw WHERE cw.card_id=to_q.card_id), (SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
   '' AS session,
   '' AS profile_key,
   coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
@@ -980,8 +1178,20 @@ func listProjectCandidatesTx(
   AND json_extract(r.record,'$.state')='in_progress'
   AND `+requestSupportedProtocolSQL+`
   AND to_q.status='queued'
-  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
-  AND `+requestNoActiveExecutor+`
+  AND (
+   (NOT (`+requestUsesTaskResultSQL+`)
+    AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+    AND `+requestNoActiveExecutor+`)
+   OR
+   (`+requestUsesTaskResultSQL+`
+    AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.participant IN (to_q.card_id,'coordinator') AND blocked.phase='blocked')
+    AND `+cardUnitNoActiveExecutorPrefix+`
+    AND NOT EXISTS (SELECT 1 FROM acp_assignments busy WHERE busy.request_id=r.id AND busy.participant=to_q.card_id AND busy.phase IN ('setup','running'))
+    AND NOT EXISTS (SELECT 1 FROM card_reviews cr_busy WHERE cr_busy.card_id=to_q.card_id AND cr_busy.state='running')
+    AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac_busy WHERE cac_busy.card_id=to_q.card_id AND cac_busy.state='running')
+    AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto_busy WHERE cto_busy.request_id=r.id AND cto_busy.card_id=to_q.card_id AND cto_busy.status='running')
+    AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci_busy WHERE cci_busy.request_id=r.id AND cci_busy.card_id=to_q.card_id AND cci_busy.status IN ('submitted','prepared')))
+  )
  UNION ALL
  SELECT 'request_research' AS kind,
   r.id AS request_id,
@@ -1018,7 +1228,7 @@ func listProjectCandidatesTx(
   '' AS review_id,
   a.participant AS participant,
   q.workspace AS workspace,
-  COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
+  COALESCE((SELECT cw.repo_common_dir FROM card_workspaces cw WHERE cw.card_id=a.participant), (SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
   a.session AS session,
   a.profile_key AS profile_key,
   coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
@@ -1032,11 +1242,13 @@ func listProjectCandidatesTx(
  `+eligibleACP+`
   AND a.phase='idle'
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
-  AND `+requestNoActiveExecutor+`
+  AND `+acpAssignmentNoActiveExecutor+`
 )
 SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, protocol_version, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
+		projectID,
+		projectID,
 		projectID,
 		projectID,
 		projectID,
@@ -1263,6 +1475,70 @@ func (s *Store) claimProjectWorkOnce(
 	return s.commitSelectedCandidateTx(ctx, tx, projectID, cand, candRepoDir, now, maxRounds, opts.Profile)
 }
 
+func (s *Store) commitCardReviewClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	cand workCandidate,
+	candRepoDir string,
+	maxRounds int,
+) (*ClaimedProjectWork, bool, error) {
+	rvCand, err := loadPendingCardReviewByIDTx(ctx, tx, cand.reviewID)
+	if err != nil || rvCand == nil {
+		return nil, false, err
+	}
+	claimed, staleStopped, err := claimCardReviewCandidateTx(ctx, tx, s.CallbackClients(), projectID, rvCand, maxRounds)
+	if err != nil {
+		return nil, false, err
+	}
+	claimID := ""
+	if !staleStopped && claimed != nil {
+		claimID = claimed.Claim
+	}
+	if err := s.commitClaimWithRepo(tx, claimID, candRepoDir); err != nil {
+		return nil, false, err
+	}
+	if staleStopped {
+		return nil, true, nil
+	}
+	if claimed == nil {
+		return nil, false, nil
+	}
+	return &ClaimedProjectWork{Review: claimed, RepoDir: candRepoDir}, false, nil
+}
+
+func (s *Store) commitCardAcceptanceCheckClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	cand workCandidate,
+	candRepoDir string,
+	now time.Time,
+) (*ClaimedProjectWork, bool, error) {
+	acCand, err := loadQueuedCardAcceptanceCheckByIDTx(ctx, tx, cand.reviewID)
+	if err != nil || acCand == nil {
+		return nil, false, err
+	}
+	claimed, staleStopped, err := claimCardAcceptanceCheckCandidateTx(ctx, tx, projectID, acCand, now.UTC().Format("2006-01-02T15:04:05.999999999Z"))
+	if err != nil {
+		return nil, false, err
+	}
+	claimID := ""
+	if !staleStopped && claimed != nil {
+		claimID = claimed.Claim
+	}
+	if err := s.commitClaimWithRepo(tx, claimID, candRepoDir); err != nil {
+		return nil, false, err
+	}
+	if staleStopped {
+		return nil, true, nil
+	}
+	if claimed == nil {
+		return nil, false, nil
+	}
+	return &ClaimedProjectWork{AcceptanceCheck: claimed, RepoDir: candRepoDir}, false, nil
+}
+
 func (s *Store) commitSelectedCandidateTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1276,8 +1552,12 @@ func (s *Store) commitSelectedCandidateTx(
 	switch cand.kind {
 	case "review":
 		return s.commitReviewClaimTx(ctx, tx, projectID, cand, candRepoDir, maxRounds)
+	case "card_review":
+		return s.commitCardReviewClaimTx(ctx, tx, projectID, cand, candRepoDir, maxRounds)
 	case "acceptance_check":
 		return s.commitAcceptanceCheckClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
+	case "card_acceptance_check":
+		return s.commitCardAcceptanceCheckClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
 	case "tech_op":
 		return s.commitTechOpClaimTx(ctx, tx, projectID, cand, candRepoDir, now, maxRounds)
 	case "request_research":

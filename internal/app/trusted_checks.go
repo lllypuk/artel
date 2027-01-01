@@ -227,9 +227,16 @@ func collectRepositoryBoundaryRoots(ctx context.Context, projectRoot, workdir, c
 
 func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir, commonDir string) ([]string, error) {
 	roots := repositoryBoundaryRoots(projectRoot, commonDir, workdir)
+	if commonDir == "" {
+		return deduplicateCleanPaths(roots), nil
+	}
 	inspectDir := workdir
 	if inspectDir == "" {
 		inspectDir = projectRoot
+	} else if projectRoot != "" {
+		if _, err := os.Stat(filepath.Join(inspectDir, ".git")); err != nil {
+			inspectDir = projectRoot
+		}
 	}
 	if inspectDir != "" {
 		wtRoots, err := listCheckoutWorktreeRoots(ctx, gitBin, inspectDir)

@@ -20,6 +20,7 @@ func mustCreatePlanApprovalRequest(t *testing.T, s *Store, projectID, goal strin
 	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
 		ProjectID:           projectID,
 		Goal:                goal,
+		ProtocolVersion:     domain.RequestProtocolReviewFlow,
 		RequirePlanApproval: true,
 	})
 	if err != nil {

@@ -244,8 +244,9 @@ func createStartedTestRequest(t *testing.T, s *store.Store, projID, goal string)
 		Action: "create",
 		Actor:  domain.RequestOwner,
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: projID,
-		Goal:      goal,
+		ProjectID:       projID,
+		Goal:            goal,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

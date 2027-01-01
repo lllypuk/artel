@@ -194,7 +194,7 @@ func TestBoundProjectReadinessAndRestartProfileMismatchFailsClosed(t *testing.T)
 
 	reqARes, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: projA.ID, Goal: "Work A"})
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: projA.ID, Goal: "Work A", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestBoundProjectReadinessAndRestartProfileMismatchFailsClosed(t *testing.T)
 	}
 	if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: projB.ID, Goal: "Work B"}); err != nil {
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: projB.ID, Goal: "Work B", ProtocolVersion: domain.RequestProtocolReviewFlow}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -308,7 +308,7 @@ func TestACPWorkersPreDispatchBlocksDriftedBindingVersion(t *testing.T) {
 	}
 	reqRes, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "Pre-dispatch test"})
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "Pre-dispatch test", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,6 +76,7 @@ type deliveryPolicyCLIOptions struct {
 	tokenPath       string
 	projectID       string
 	requestID       string
+	cardID          string
 	deliveryID      string
 	requestKey      string
 	expectedVersion int64
@@ -334,6 +335,7 @@ func runRequestsDeliveries(args []string, out, errOut io.Writer) int {
 		"Owner-only: list durable revision delivery outcomes for a request.",
 	)
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
+	fs.StringVar(&opts.cardID, "card", "", "optional task card UUID for task_result_v1 per-card deliveries")
 	fs.Int64Var(&opts.after, "after", 0, "pagination sequence cursor")
 	fs.IntVar(&opts.limit, "limit", 20, "maximum items per page (1..100)")
 	if help, msg := parseDeliveryPolicyFlags(fs, args, &opts, out); help {
@@ -341,8 +343,8 @@ func runRequestsDeliveries(args []string, out, errOut io.Writer) int {
 	} else if msg != "" {
 		return resultFail(errOut, "requests", 2, msg)
 	}
-	if !validCanonicalID(opts.requestID) {
-		return resultFail(errOut, "requests", 2, "valid --request UUID required")
+	if !validCanonicalID(opts.requestID) || (opts.cardID != "" && !validCanonicalID(opts.cardID)) {
+		return resultFail(errOut, "requests", 2, "valid --request (and optional --card) UUID required")
 	}
 	if opts.after < 0 || opts.limit < 1 || opts.limit > 100 {
 		return resultFail(errOut, "requests", 2, "invalid --after or --limit")
@@ -359,8 +361,22 @@ func runRequestsDeliveries(args []string, out, errOut io.Writer) int {
 		q.Set("limit", strconv.Itoa(opts.limit))
 	}
 	path := "/acp/v1/requests/" + opts.requestID + "/deliveries"
+	if opts.cardID != "" {
+		path = "/acp/v1/requests/" + opts.requestID + "/cards/" + opts.cardID + "/deliveries"
+	}
 	if len(q) > 0 {
 		path += "?" + q.Encode()
+	}
+	if opts.cardID != "" {
+		var page store.CardDeliveryPage
+		raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, path, "", projectDefaultClientTimeout, nil, &page)
+		if err != nil {
+			return resultFail(errOut, "requests", 1, formatProjectError(err, "", false))
+		}
+		if page.Items == nil {
+			return resultFail(errOut, "requests", 1, "invalid API response")
+		}
+		return printOutput(out, strings.TrimSpace(string(raw)))
 	}
 	var page store.RevisionDeliveryPage
 	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, path, "", projectDefaultClientTimeout, nil, &page)
@@ -378,24 +394,38 @@ func runRequestsDeliveryShow(args []string, out, errOut io.Writer) int {
 	fs := newDeliveryPolicyFlagSet(
 		"artelctl requests delivery",
 		&opts,
-		"Owner-only: inspect one durable revision delivery record, its attempts, and recovery guidance (wait for in_progress; reconcile only unknown via delivery-resolve).",
+		"Owner-only: inspect one durable revision or per-card delivery record, its attempts, and recovery guidance (wait for in_progress; reconcile only unknown via delivery-resolve).",
 	)
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
+	fs.StringVar(&opts.cardID, "card", "", "optional task card UUID for task_result_v1 per-card delivery")
 	fs.StringVar(&opts.deliveryID, "delivery", "", "delivery UUID (required)")
 	if help, msg := parseDeliveryPolicyFlags(fs, args, &opts, out); help {
 		return 0
 	} else if msg != "" {
 		return resultFail(errOut, "requests", 2, msg)
 	}
-	if !validCanonicalID(opts.requestID) || !validCanonicalID(opts.deliveryID) {
-		return resultFail(errOut, "requests", 2, "valid --request and --delivery UUIDs required")
+	if !validCanonicalID(opts.requestID) || !validCanonicalID(opts.deliveryID) || (opts.cardID != "" && !validCanonicalID(opts.cardID)) {
+		return resultFail(errOut, "requests", 2, "valid --request, --delivery (and optional --card) UUIDs required")
 	}
 	token, err := loadOwnerProjectToken(opts.tokenPath)
 	if err != nil {
 		return resultFail(errOut, "requests", 1, err.Error())
 	}
+	path := "/acp/v1/requests/" + opts.requestID + "/deliveries/" + opts.deliveryID
+	if opts.cardID != "" {
+		path = "/acp/v1/requests/" + opts.requestID + "/cards/" + opts.cardID + "/deliveries/" + opts.deliveryID
+		var detail domain.CardDeliveryDetail
+		raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, path, "", projectDefaultClientTimeout, nil, &detail)
+		if err != nil {
+			return resultFail(errOut, "requests", 1, formatProjectError(err, "", false))
+		}
+		if detail.Delivery.ID != opts.deliveryID || detail.Attempts == nil {
+			return resultFail(errOut, "requests", 1, "invalid API response")
+		}
+		return printOutput(out, strings.TrimSpace(string(raw)))
+	}
 	var detail domain.RevisionDeliveryDetail
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/acp/v1/requests/"+opts.requestID+"/deliveries/"+opts.deliveryID, "", projectDefaultClientTimeout, nil, &detail)
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, path, "", projectDefaultClientTimeout, nil, &detail)
 	if err != nil {
 		return resultFail(errOut, "requests", 1, formatProjectError(err, "", false))
 	}
@@ -410,9 +440,10 @@ func runRequestsDeliveryResolve(args []string, out, errOut io.Writer) int {
 	fs := newDeliveryPolicyFlagSet(
 		"artelctl requests delivery-resolve",
 		&opts,
-		"Owner-only: reconcile an unknown revision delivery outcome after external verification (only state=unknown is reconcilable; wait for in_progress attempts or daemon restart recovery first).",
+		"Owner-only: reconcile an unknown revision or per-card delivery outcome after external verification (only state=unknown is reconcilable; wait for in_progress attempts or daemon restart recovery first).",
 	)
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
+	fs.StringVar(&opts.cardID, "card", "", "optional task card UUID for task_result_v1 per-card delivery")
 	fs.StringVar(&opts.deliveryID, "delivery", "", "delivery UUID (required)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "current delivery version (required)")
 	fs.StringVar(&opts.resolution, "resolution", "", "reconciliation outcome (confirm_succeeded|confirm_not_applied)")
@@ -424,8 +455,8 @@ func runRequestsDeliveryResolve(args []string, out, errOut io.Writer) int {
 	} else if msg != "" {
 		return resultFail(errOut, "requests", 2, msg)
 	}
-	if !validCanonicalID(opts.requestID) || !validCanonicalID(opts.deliveryID) {
-		return resultFail(errOut, "requests", 2, "valid --request and --delivery UUIDs required")
+	if !validCanonicalID(opts.requestID) || !validCanonicalID(opts.deliveryID) || (opts.cardID != "" && !validCanonicalID(opts.cardID)) {
+		return resultFail(errOut, "requests", 2, "valid --request, --delivery (and optional --card) UUIDs required")
 	}
 	if !opts.hasExpectedVer || opts.expectedVersion < 1 {
 		return resultFail(errOut, "requests", 2, "positive --expected-version required")
@@ -453,8 +484,21 @@ func runRequestsDeliveryResolve(args []string, out, errOut io.Writer) int {
 		Reason:          opts.reason,
 		ExternalRef:     opts.externalRef,
 	}
+	if opts.cardID != "" {
+		path := "/acp/v1/requests/" + opts.requestID + "/cards/" + opts.cardID + "/deliveries/" + opts.deliveryID + "/resolve"
+		var updated domain.CardDelivery
+		raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, path, key, projectDefaultClientTimeout, payload, &updated)
+		if err != nil {
+			return resultFail(errOut, "requests", 1, formatProjectError(err, key, false))
+		}
+		if updated.ID != opts.deliveryID {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
+		}
+		return printCommittedResult(out, errOut, "requests", strings.TrimSpace(string(raw)), updated.ID, key)
+	}
+	path := "/acp/v1/requests/" + opts.requestID + "/deliveries/" + opts.deliveryID + "/resolve"
 	var updated domain.RevisionDelivery
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/acp/v1/requests/"+opts.requestID+"/deliveries/"+opts.deliveryID+"/resolve", key, projectDefaultClientTimeout, payload, &updated)
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, path, key, projectDefaultClientTimeout, payload, &updated)
 	if err != nil {
 		return resultFail(errOut, "requests", 1, formatProjectError(err, key, false))
 	}

@@ -199,8 +199,9 @@ func createE2EProjectAndSeedConfig(t *testing.T, h http.Handler, ownerTok, repoD
 func createStartedE2ERequestAndCard(t *testing.T, h http.Handler, s *store.Store, ownerTok, instance, projID string) (string, string, app.RequestCredential, app.RequestCredential, string) {
 	t.Helper()
 	reqRec := httpJSONReq(t, h, "POST", "/acp/v1/requests", ownerTok, "", uuid.NewV4().String(), map[string]any{
-		"project_id": projID,
-		"goal":       "Local HTML form with JS bundle, temp DB and browser check",
+		"project_id":       projID,
+		"goal":             "Local HTML form with JS bundle, temp DB and browser check",
+		"protocol_version": domain.RequestProtocolReviewFlow,
 		"acceptance_checks": []map[string]any{
 			{"id": "browser_form", "kind": "browser", "source": "trusted_verifier", "profile": "br_form"},
 		},

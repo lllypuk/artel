@@ -174,7 +174,7 @@ func TestDirectOnlyProjectAttachReadinessAndExecution(t *testing.T) {
 func startCoordCardForTechOpTest(t *testing.T, h v44AppHarness, projID, headSHA, goal string) (domain.Request, domain.RequestCard, *store.ClaimedProjectWork) {
 	t.Helper()
 	ctx := t.Context()
-	reqRes, err := h.ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{ProjectID: projID, Goal: goal})
+	reqRes, err := h.ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{ProjectID: projID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -89,6 +89,7 @@ type Action struct {
 	View         ViewKind
 	Attention    *AttentionItem
 	RequestID    string
+	CardID       string
 	ProjectID    string
 	After        string
 	Limit        int

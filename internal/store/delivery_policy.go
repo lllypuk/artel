@@ -707,32 +707,33 @@ func (s *Store) RecoverRevisionDeliveries(ctx context.Context) error {
 		return err
 	}
 	ids, err := loadInProgressDeliveryIDsTx(ctx, tx)
-	if err != nil || len(ids) == 0 {
-		if err != nil {
-			return err
-		}
-		return tx.Commit()
+	if err != nil {
+		return err
 	}
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err := tx.ExecContext(ctx, `UPDATE request_delivery_attempts
+	if len(ids) > 0 {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := tx.ExecContext(ctx, `UPDATE request_delivery_attempts
  SET state='unknown', unknown_reason=?, finished_at=?
  WHERE state='in_progress'`, domain.RevisionDeliveryUnknownDaemonRestart, now); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE request_deliveries
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE request_deliveries
  SET state='unknown', active_attempt_id='', unknown_reason=?, version=version+1, updated_at=?, finished_at=?
  WHERE state='in_progress'`, domain.RevisionDeliveryUnknownDaemonRestart, now, now); err != nil {
-		return err
+			return err
+		}
+		for _, id := range ids {
+			updated, err := loadRevisionDeliveryByIDTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if err := saveDeliveryOutcomeReceiptTx(ctx, tx, id, updated); err != nil {
+				return err
+			}
+		}
 	}
-	for _, id := range ids {
-		updated, err := loadRevisionDeliveryByIDTx(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err := saveDeliveryOutcomeReceiptTx(ctx, tx, id, updated); err != nil {
-			return err
-		}
+	if err := recoverCardDeliveriesTx(ctx, tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

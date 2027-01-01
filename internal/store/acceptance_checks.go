@@ -30,11 +30,17 @@ type AcceptanceCheckPolicy struct {
 // ClaimedAcceptanceCheck holds all durable inputs needed by the daemon worker
 // to execute one isolated trusted acceptance check against a pinned revision.
 type ClaimedAcceptanceCheck struct {
-	Run         domain.AcceptanceCheckRun
-	ProjectID   string
-	ProjectRoot string
-	Workspace   RequestWorkspace
-	Claim       string
+	Run               domain.AcceptanceCheckRun
+	CardID            string
+	ResultVersion     int64
+	ProjectID         string
+	ProjectRoot       string
+	Workspace         RequestWorkspace
+	ArtifactID        string
+	ArtifactDigest    string
+	ArtifactMediaType string
+	ArtifactContent   string
+	Claim             string
 }
 
 // AcceptanceCheckFinish carries the parsed outcome of a claimed isolated check
@@ -393,7 +399,7 @@ func summarizeAcceptanceOutcomes(outcomes []domain.AcceptanceCheckOutcome) domai
 		case string(domain.AcceptanceCheckUnavailable), string(domain.AcceptanceCheckTimedOut),
 			string(domain.AcceptanceCheckError), string(domain.AcceptanceCheckInterrupted):
 			hasUnavailable = true
-		case "missing", "stale_revision":
+		case "missing", "stale_revision", string(domain.AcceptanceCheckCancelled):
 			hasMissingOrStale = true
 		case "waived":
 			hasWaived = true
@@ -674,6 +680,16 @@ func (t *requestTx) enrichRequestAcceptance(req *domain.Request) error {
 }
 
 func (t *requestTx) enrichRequestAcceptanceWithHint(req *domain.Request, hint CandidateRevisionHint) error {
+	if req.UsesTaskResult() {
+		criteria, status, outcomes, err := evaluateTaskResultRequestAcceptanceTx(t.ctx, t.tx, *req, "")
+		if err != nil || criteria == nil {
+			return err
+		}
+		req.AcceptanceCriteria = criteria
+		req.AcceptanceStatus = status
+		req.AcceptanceChecks = outcomes
+		return nil
+	}
 	criteria, err := loadRequestAcceptanceCriteriaTx(t.ctx, t.tx, req.ID, req.ProjectID)
 	if err != nil || criteria == nil || len(criteria.Checks) == 0 {
 		return err
@@ -776,7 +792,7 @@ func candidateRevisionProbeTx(ctx context.Context, tx *sql.Tx, requestID string)
 	if err != nil {
 		return CandidateRevisionProbe{}, false, nil
 	}
-	if req.State != "in_progress" || req.Result != nil || !req.HasSupportedProtocol() {
+	if req.State != "in_progress" || req.Result != nil || !req.HasSupportedProtocol() || req.UsesTaskResult() {
 		return CandidateRevisionProbe{}, false, nil
 	}
 	cards, _, ready, err := loadReadyCandidateCardsTx(ctx, tx, requestID, req.ProtocolVersion)
@@ -835,7 +851,16 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}
-	criteria, status, outcomes, _, err := evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, rev)
+	var (
+		criteria *domain.RequestAcceptanceCriteria
+		status   domain.RequestAcceptanceStatus
+		outcomes []domain.AcceptanceCheckOutcome
+	)
+	if t.request.UsesTaskResult() {
+		criteria, status, outcomes, err = evaluateTaskResultRequestAcceptanceTx(t.ctx, t.tx, t.request, q.Revision)
+	} else {
+		criteria, status, outcomes, _, err = evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, rev)
+	}
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}
@@ -859,7 +884,13 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 			return domain.RequestAcceptanceSnapshot{}, curErr
 		}
 		progressRev = currentRev
-		if currentRev != rev {
+		if t.request.UsesTaskResult() {
+			_, _, curOutcomes, evalErr := evaluateTaskResultRequestAcceptanceTx(t.ctx, t.tx, t.request, "")
+			if evalErr != nil {
+				return domain.RequestAcceptanceSnapshot{}, evalErr
+			}
+			progressOutcomes = curOutcomes
+		} else if currentRev != rev {
 			_, _, curOutcomes, _, evalErr := evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, currentRev)
 			if evalErr != nil {
 				return domain.RequestAcceptanceSnapshot{}, evalErr
@@ -1124,6 +1155,9 @@ func (t *requestTx) planRunChecksAction(in RequestInput, projectRoot string, ws 
 }
 
 func (t *requestTx) validateRunChecksPreconditions(in RequestInput, guard *RequestCommitGuard, policy *AcceptanceCheckPolicy) (*domain.RequestAcceptanceCriteria, []domain.VerifiedCard, error) {
+	if t.request.UsesTaskResult() {
+		return nil, nil, domain.Conflict("task_result_v1 requests run acceptance checks per card via card-run-checks")
+	}
 	if !validRevision(in.Revision) {
 		return nil, nil, domain.Invalid("exact revision required")
 	}
@@ -1529,7 +1563,63 @@ func acceptanceRunGroupMatchesCurrentCandidateTx(ctx context.Context, tx *sql.Tx
 	return true, nil
 }
 
+func parseCardAcceptanceSourceID(sourceID string) (cardID, runID, state string, ok bool) {
+	rest, found := strings.CutPrefix(sourceID, "card_acceptance:")
+	if !found || rest == "" {
+		return "", "", "", false
+	}
+	cardID, afterCard, ok1 := strings.Cut(rest, ":")
+	if !ok1 || !observerUUID(cardID) {
+		return "", "", "", false
+	}
+	runID, state, ok2 := strings.Cut(afterCard, ":")
+	if !ok2 || !observerUUID(runID) || state == "" {
+		return "", "", "", false
+	}
+	return cardID, runID, state, true
+}
+
+func cardAcceptanceNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n domain.RequestNotification, cardID, runID string) (bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "card_acceptance_runs")
+	if err != nil || !hasTbl {
+		return false, err
+	}
+	row := tx.QueryRowContext(ctx, `SELECT `+cardAcceptanceRunCols+`
+ FROM card_acceptance_runs
+ WHERE request_id=? AND card_id=? AND id=? AND superseded_by=''`, n.RequestID, cardID, runID)
+	run, err := scanCardAcceptanceRunRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !run.State.IsBlocking() || run.State == domain.AcceptanceCheckFailed {
+		return false, nil
+	}
+	if active, err := hasActiveCardAcceptanceChecksTx(ctx, tx, cardID); err != nil || active {
+		return false, err
+	}
+	var blocked bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+		n.RequestID, cardID).Scan(&blocked); err != nil || !blocked {
+		return false, err
+	}
+	evID, _, isAcc, err := latestCardBlockIsAcceptanceCheckTx(ctx, tx, n.RequestID, cardID)
+	if err != nil || !isAcc {
+		return false, err
+	}
+	if n.EventID != "" && evID != n.EventID {
+		return false, nil
+	}
+	return true, nil
+}
+
 func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n domain.RequestNotification) (bool, error) {
+	if cardID, runID, _, ok := parseCardAcceptanceSourceID(n.SourceID); ok {
+		return cardAcceptanceNotificationSourceActiveTx(ctx, tx, n, cardID, runID)
+	}
 	exists, err := hasTable(ctx, tx, "request_acceptance_runs")
 	if err != nil || !exists {
 		return false, err
@@ -1585,12 +1675,59 @@ func acceptanceCheckBlockedParticipantActiveTx(ctx context.Context, tx *sql.Tx, 
 	return isAcc, err
 }
 
+func cardAcceptanceSourceID(cardID, runID, state string) string {
+	return fmt.Sprintf("card_acceptance:%s:%s:%s", cardID, runID, state)
+}
+
+func cardAcceptanceSourceIDFromEventTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) (string, bool, error) {
+	if eventID == "" {
+		return "", false, nil
+	}
+	hasEv, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !hasEv {
+		return "", false, err
+	}
+	var cardID, runID, state string
+	err = tx.QueryRowContext(ctx, `SELECT
+ coalesce(json_extract(record,'$.card_id'),''),
+ coalesce(json_extract(record,'$.check_run_id'),''),
+ coalesce(json_extract(record,'$.check_state'),'')
+ FROM request_events
+ WHERE event_id=? AND request_id=? AND kind='work_blocked' AND json_extract(record,'$.block_source')='acceptance_check'`,
+		eventID, requestID).Scan(&cardID, &runID, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if cardID == "" || runID == "" || state == "" {
+		return "", false, nil
+	}
+	return cardAcceptanceSourceID(cardID, runID, state), true, nil
+}
+
+func resolveBlockReactionAcceptanceSourceIDTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (string, error) {
+	if r.SourceID != "" || r.EventID == "" {
+		return r.SourceID, nil
+	}
+	cardSrc, ok, err := cardAcceptanceSourceIDFromEventTx(ctx, tx, r.RequestID, r.EventID)
+	if err != nil || !ok {
+		return "", err
+	}
+	return cardSrc, nil
+}
+
 func acceptanceCheckBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
-	if r.SourceID != "" {
+	sourceID, err := resolveBlockReactionAcceptanceSourceIDTx(ctx, tx, r)
+	if err != nil {
+		return false, err
+	}
+	if sourceID != "" {
 		return acceptanceCheckNotificationSourceActiveTx(ctx, tx, domain.RequestNotification{
 			RequestID:   r.RequestID,
 			Kind:        domain.NotificationKindWorkBlocked,
-			SourceID:    r.SourceID,
+			SourceID:    sourceID,
 			BlockSource: r.BlockSource,
 			Participant: r.Participant,
 			EventID:     r.EventID,
@@ -1714,6 +1851,9 @@ func lookupLatestAcceptanceBlockEventForGroupTx(ctx context.Context, tx *sql.Tx,
 func (t *requestTx) validateWaiveInput(in RequestInput) (*domain.RequestAcceptanceCriteria, error) {
 	if t.Actor != domain.RequestOwner || t.Claim != "" {
 		return nil, requestDenied()
+	}
+	if t.request.UsesTaskResult() {
+		return nil, domain.Conflict("request-level acceptance check waivers are not supported for task_result_v1")
 	}
 	criteria, err := loadRequestAcceptanceCriteriaTx(t.ctx, t.tx, t.RequestID, t.request.ProjectID)
 	if err != nil {
@@ -2438,9 +2578,6 @@ func (s *Store) RecoverAcceptanceChecks(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(running) == 0 {
-		return nil
-	}
 	now := s.acpNow().UTC().Format("2006-01-02T15:04:05.999999999Z")
 	for _, run := range running {
 		run.State = domain.AcceptanceCheckInterrupted
@@ -2459,6 +2596,9 @@ func (s *Store) RecoverAcceptanceChecks(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	if err := recoverCardAcceptanceChecksTx(ctx, tx, s.callbackClients); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -2502,9 +2642,6 @@ func (s *Store) ReconcileUnservicedAcceptanceChecks(ctx context.Context, service
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(unserviced) == 0 {
-		return nil
-	}
 	now := s.acpNow().UTC().Format("2006-01-02T15:04:05.999999999Z")
 	for _, run := range unserviced {
 		run.State = domain.AcceptanceCheckUnavailable
@@ -2521,6 +2658,9 @@ func (s *Store) ReconcileUnservicedAcceptanceChecks(ctx context.Context, service
 		if err := reconcileAcceptanceRunGroupFinishTx(ctx, tx, s.CallbackClients(), run, now); err != nil {
 			return err
 		}
+	}
+	if err := reconcileUnservicedCardAcceptanceChecksTx(ctx, tx, s.callbackClients, servicedProjects); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

@@ -49,6 +49,7 @@ const (
 	AcceptanceCheckTimedOut    AcceptanceCheckRunState = "timed_out"
 	AcceptanceCheckError       AcceptanceCheckRunState = "error"
 	AcceptanceCheckInterrupted AcceptanceCheckRunState = "interrupted"
+	AcceptanceCheckCancelled   AcceptanceCheckRunState = "cancelled"
 )
 
 // ValidAcceptanceCheckRunState reports whether s is a supported run state.
@@ -61,7 +62,8 @@ func ValidAcceptanceCheckRunState(s AcceptanceCheckRunState) bool {
 		AcceptanceCheckUnavailable,
 		AcceptanceCheckTimedOut,
 		AcceptanceCheckError,
-		AcceptanceCheckInterrupted:
+		AcceptanceCheckInterrupted,
+		AcceptanceCheckCancelled:
 		return true
 	default:
 		return false

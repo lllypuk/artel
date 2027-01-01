@@ -111,7 +111,7 @@ func assertPiRunningRPCErrorEndToEnd(t *testing.T, fx sandboxReadinessFixture, w
 	snap := &ACPRuntimeSnapshot{Resolved: acp.ResolvedConfig{Config: cfg}}
 
 	reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: fx.projectID, Goal: "Pi RPC error diagnostic test CANARY_PROMPT_GOAL",
+		ProjectID: fx.projectID, Goal: "Pi RPC error diagnostic test CANARY_PROMPT_GOAL", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -285,7 +285,7 @@ func assertPiFinalHandoffPreservedOnRPCError(t *testing.T, fx sandboxReadinessFi
 func setupPiDeveloperCardReadyForHandoff(t *testing.T, fx sandboxReadinessFixture, ws *RequestWorkspaces) (reqID, cardID, worktreePath string) {
 	t.Helper()
 	reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: fx.projectID, Goal: "Pi confirmed handoff preserved on late rpc_error",
+		ProjectID: fx.projectID, Goal: "Pi confirmed handoff preserved on late rpc_error", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -362,7 +362,7 @@ func assertPiSetupAndTimeoutRPCErrorDiagnostics(t *testing.T, fx sandboxReadines
 	t.Helper()
 	// 1. Setup-stage session_new HTML RPC error carries safe metadata and never retries.
 	reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: fx.projectID, Goal: "Pi setup session_new HTML RPC error",
+		ProjectID: fx.projectID, Goal: "Pi setup session_new HTML RPC error", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -395,7 +395,7 @@ func assertPiSetupAndTimeoutRPCErrorDiagnostics(t *testing.T, fx sandboxReadines
 
 	// 2. Cleanup-deadline timeout after captured session_prompt RPC error must still preserve RPC metadata.
 	reqRes2, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: fx.projectID, Goal: "Pi cleanup-deadline timeout preserves RPC diagnostic",
+		ProjectID: fx.projectID, Goal: "Pi cleanup-deadline timeout preserves RPC diagnostic", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

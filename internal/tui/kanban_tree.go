@@ -605,6 +605,12 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []
 		}
 		details = append(details, "Карточка: "+cardLabel)
 		details = append(details, "Стадия: "+kanbanBoardStageRU(task.BoardStage))
+		if task.CardResultState != nil && task.CardResultState.LatestResultVersion > 0 {
+			details = append(details, fmt.Sprintf("Результат: v%d (%s)", task.CardResultState.LatestResultVersion, SanitizeInline(task.CardResultState.AcceptanceState)))
+		}
+		if task.ReviewBudget != nil && (task.ReviewBudget.ConsumedRounds > 0 || task.ReviewBudget.Exhausted) {
+			details = append(details, fmt.Sprintf("Ревью: %d/%d", task.ReviewBudget.ConsumedRounds, task.ReviewBudget.EffectiveMaxRounds))
+		}
 		if task.WaitReason != "" {
 			details = append(details, "Ожидание: "+kanbanWaitReasonRU(task.WaitReason))
 		}

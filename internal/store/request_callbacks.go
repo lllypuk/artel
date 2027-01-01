@@ -660,15 +660,11 @@ func materializeLateCallbackDecisionsTx(ctx context.Context, tx *sql.Tx, request
 }
 
 func materializeLateCallbackBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, b domain.CallbackBinding, now string) error {
-	blockedList, blockedSet, err := loadBlockedParticipantsTx(ctx, tx, requestID)
+	reviewCands, acceptanceCands, uncoveredBlocked, err := resolveAllActiveBlockCandidatesTx(ctx, tx, requestID)
 	if err != nil {
 		return err
 	}
-	rvCand, rvActive, reviewCoversCoord, err := resolveActiveReviewBlockCandidateTx(ctx, tx, requestID, blockedSet)
-	if err != nil {
-		return err
-	}
-	if rvActive {
+	for _, rvCand := range reviewCands {
 		if err := insertCallbackIfAbsentTx(ctx, tx, b, callbackCandidate{
 			Kind:        domain.CallbackKindWorkBlocked,
 			SourceID:    rvCand.SourceID,
@@ -681,11 +677,7 @@ func materializeLateCallbackBlocksTx(ctx context.Context, tx *sql.Tx, requestID 
 			return err
 		}
 	}
-	acCand, acActive, acceptanceCoversCoord, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
-	if err != nil {
-		return err
-	}
-	if acActive {
+	for _, acCand := range acceptanceCands {
 		if err := insertCallbackIfAbsentTx(ctx, tx, b, callbackCandidate{
 			Kind:        domain.CallbackKindWorkBlocked,
 			SourceID:    acCand.SourceID,
@@ -696,10 +688,7 @@ func materializeLateCallbackBlocksTx(ctx context.Context, tx *sql.Tx, requestID 
 			return err
 		}
 	}
-	for _, participant := range blockedList {
-		if participant == reviewCoversCoord || participant == acceptanceCoversCoord {
-			continue
-		}
+	for _, participant := range uncoveredBlocked {
 		sourceID, evID, err := resolveACPBlockSourceTx(ctx, tx, requestID, participant)
 		if err != nil {
 			return err

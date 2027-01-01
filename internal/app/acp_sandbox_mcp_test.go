@@ -222,7 +222,7 @@ func runStalledDiagnosticCase(t *testing.T, obs store.ACPTurnFinish, wantSubstr 
 		t.Fatal(err)
 	}
 	reqRes, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID, Goal: "Diagnostic test",
+		ProjectID: proj.ID, Goal: "Diagnostic test", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -583,7 +583,7 @@ func assertMCPPlanningSkillPromptsUseMCPWithoutCLIFlags(t *testing.T, fx sandbox
 func TestACPWorkersTurnRecordsSandboxedMCPUnreachableChannelDiagnostic(t *testing.T) {
 	fx := setupSandboxReadinessFixture(t)
 	reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: fx.projectID, Goal: "Worker-side MCP stall diagnostic test",
+		ProjectID: fx.projectID, Goal: "Worker-side MCP stall diagnostic test", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -716,7 +716,7 @@ func assertInlineSandboxedCLIFailsWorkerPreflightBeforeRunACP(t *testing.T, fx s
 	defer func() { runACP = prev }()
 
 	reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: fx.projectID, Goal: "Inline sandbox+cli preflight block test",
+		ProjectID: fx.projectID, Goal: "Inline sandbox+cli preflight block test", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

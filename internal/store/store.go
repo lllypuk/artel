@@ -141,7 +141,10 @@ var v48Schema string
 //go:embed v49_schema.sql
 var v49Schema string
 
-const schemaVersion = 49
+//go:embed v50_schema.sql
+var v50Schema string
+
+const schemaVersion = 50
 
 type Store struct {
 	db                  *sql.DB
@@ -319,15 +322,20 @@ func requireSchemaQueries(ctx context.Context, tx *sql.Tx, queries []string, mes
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	needsFKOff, err := s.needsV15NotificationMigration(ctx)
+	needsFKOff, err := s.needsMigrationFKOff(ctx)
 	if err != nil {
 		return err
 	}
 	if needsFKOff {
 		if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
-			return fmt.Errorf("disable foreign keys for v16 migration: %w", err)
+			return fmt.Errorf("disable foreign keys for migration: %w", err)
+		}
+		if _, err := s.db.ExecContext(ctx, "PRAGMA legacy_alter_table=ON"); err != nil {
+			_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
+			return fmt.Errorf("enable legacy_alter_table for migration: %w", err)
 		}
 		defer func() {
+			_, _ = s.db.ExecContext(ctx, "PRAGMA legacy_alter_table=OFF")
 			_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
 		}()
 	}
@@ -335,6 +343,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	if needsFKOff {
+		if _, err := s.db.ExecContext(ctx, "PRAGMA legacy_alter_table=OFF"); err != nil {
+			return fmt.Errorf("restore legacy_alter_table: %w", err)
+		}
 		if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
 			return fmt.Errorf("re-enable foreign keys: %w", err)
 		}
@@ -346,7 +357,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) needsV15NotificationMigration(ctx context.Context) (bool, error) {
+func (s *Store) needsMigrationFKOff(ctx context.Context) (bool, error) {
 	var version, applicationID int
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return false, err
@@ -354,10 +365,13 @@ func (s *Store) needsV15NotificationMigration(ctx context.Context) (bool, error)
 	if err := s.db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&applicationID); err != nil {
 		return false, err
 	}
+	if version == 0 {
+		return true, nil
+	}
 	if applicationID != 1095914546 {
 		return false, nil
 	}
-	return version == 15 || (version >= 12 && version < 40), nil
+	return version >= 1 && version < schemaVersion, nil
 }
 
 func (s *Store) migrateTx(ctx context.Context) error {
@@ -545,6 +559,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateV47,
 		migrateV48,
 		migrateV49,
+		migrateV50,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {
@@ -565,6 +580,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		"SELECT task_id,result_id FROM current_task_results LIMIT 0",
 		"SELECT id,task_id,result_id,repo,revmux_task,run,payload_hash,record FROM task_reviews LIMIT 0",
 	}, "invalid task results schema"); err != nil {
+		return err
+	}
+	if err := verifyForeignKeyCheckTx(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -639,10 +657,17 @@ func (s *Store) Project(ctx context.Context, id string) (domain.Project, bool, e
 	if err != nil {
 		return domain.Project{}, false, err
 	}
-	var data, reviewMode string
-	if hasReviewMode {
+	hasWorkspaceMode, err := hasColumn(ctx, tx, "projects", "workspace_mode")
+	if err != nil {
+		return domain.Project{}, false, err
+	}
+	var data, reviewMode, workspaceMode string
+	switch {
+	case hasReviewMode && hasWorkspaceMode:
+		err = tx.QueryRowContext(ctx, "SELECT record, review_mode, workspace_mode FROM projects WHERE id=?", id).Scan(&data, &reviewMode, &workspaceMode)
+	case hasReviewMode:
 		err = tx.QueryRowContext(ctx, "SELECT record, review_mode FROM projects WHERE id=?", id).Scan(&data, &reviewMode)
-	} else {
+	default:
 		err = tx.QueryRowContext(ctx, "SELECT record FROM projects WHERE id=?", id).Scan(&data)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -661,6 +686,9 @@ func (s *Store) Project(ctx context.Context, id string) (domain.Project, bool, e
 		} else {
 			p.ReviewMode = domain.ReviewModeCoordinator
 		}
+	}
+	if p.WorkspaceMode == "" && workspaceMode == domain.ProjectWorkspaceModeNone {
+		p.WorkspaceMode = workspaceMode
 	}
 	p.ReviewMode = p.EffectiveReviewMode()
 	return p, true, tx.Commit()
@@ -694,14 +722,22 @@ func loadProjects(ctx context.Context, tx *sql.Tx, hasReviewMode bool, out *[]do
 		}
 		return nil
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT record, review_mode FROM projects ORDER BY id")
+	hasWorkspaceMode, err := hasColumn(ctx, tx, "projects", "workspace_mode")
+	if err != nil {
+		return err
+	}
+	query := "SELECT record, review_mode, 'git' FROM projects ORDER BY id"
+	if hasWorkspaceMode {
+		query = "SELECT record, review_mode, workspace_mode FROM projects ORDER BY id"
+	}
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var data, reviewMode string
-		if err := rows.Scan(&data, &reviewMode); err != nil {
+		var data, reviewMode, workspaceMode string
+		if err := rows.Scan(&data, &reviewMode, &workspaceMode); err != nil {
 			return err
 		}
 		var p domain.Project
@@ -714,6 +750,9 @@ func loadProjects(ctx context.Context, tx *sql.Tx, hasReviewMode bool, out *[]do
 			} else {
 				p.ReviewMode = domain.ReviewModeCoordinator
 			}
+		}
+		if p.WorkspaceMode == "" && workspaceMode == domain.ProjectWorkspaceModeNone {
+			p.WorkspaceMode = workspaceMode
 		}
 		*out = append(*out, p)
 	}
@@ -811,6 +850,10 @@ func persistProjects(ctx context.Context, tx *sql.Tx, projects []domain.Project)
 	if err != nil {
 		return err
 	}
+	hasWorkspaceMode, err := hasColumn(ctx, tx, "projects", "workspace_mode")
+	if err != nil {
+		return err
+	}
 	hasCandCommits, err := hasTable(ctx, tx, "candidate_commit_intents")
 	if err != nil {
 		return err
@@ -832,6 +875,12 @@ func persistProjects(ctx context.Context, tx *sql.Tx, projects []domain.Project)
 		data, err := json.Marshal(p)
 		if err != nil {
 			return err
+		}
+		if hasReviewMode && hasWorkspaceMode {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,root_path,archived,review_mode,workspace_mode,record) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET root_path=excluded.root_path,archived=excluded.archived,review_mode=excluded.review_mode,workspace_mode=excluded.workspace_mode,record=excluded.record", p.ID, p.RootPath, p.Archived, string(p.EffectiveReviewMode()), p.EffectiveWorkspaceMode(), string(data)); err != nil {
+				return err
+			}
+			continue
 		}
 		if hasReviewMode {
 			if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,root_path,archived,review_mode,record) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET root_path=excluded.root_path,archived=excluded.archived,review_mode=excluded.review_mode,record=excluded.record", p.ID, p.RootPath, p.Archived, string(p.EffectiveReviewMode()), string(data)); err != nil {

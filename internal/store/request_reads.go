@@ -12,6 +12,7 @@ type RequestQuery struct {
 	ProjectID, Participant, Revision string
 	After                            int64
 	Limit                            int
+	Version                          int64
 	WaiversAfter                     int64
 	WaiversLimit                     int
 	// Internal Git-verified candidate tip hints and verifier availability policy
@@ -50,14 +51,9 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	case "checks":
 		return t.loadAcceptanceSnapshot(q)
 	case "card":
-		c, err := t.card(t.CardID)
-		if err != nil {
-			return nil, err
-		}
-		if err := t.populateSingleCardDependencyReadiness(&c); err != nil {
-			return nil, err
-		}
-		return c, nil
+		return t.readSingleCard(q.ReviewPolicy)
+	case "card-results", "card-review-budget", "card-review", "card-checks":
+		return t.readTaskResultCardEndpoint(q)
 	case "review":
 		return t.review(t.ReviewID)
 	case "result":
@@ -73,6 +69,187 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 		}
 	}
 	return t.page(q)
+}
+
+func (t *requestTx) readTaskResultCardEndpoint(q RequestQuery) (any, error) {
+	if !t.request.UsesTaskResult() {
+		return nil, domain.Conflict("per-card task_result endpoint requires task_result_v1 protocol")
+	}
+	switch t.Action {
+	case "card-results":
+		return t.readCardResults(q)
+	case "card-review-budget":
+		return t.buildCardReviewBudget(t.CardID, q.ReviewPolicy)
+	case "card-review":
+		return loadCardReviewByIDTx(t.ctx, t.tx, t.RequestID, t.CardID, t.ReviewID)
+	case "card-checks":
+		return t.readCardAcceptanceSnapshot(q)
+	default:
+		return nil, domain.Invalid("unknown card read action")
+	}
+}
+
+func (t *requestTx) readSingleCard(reviewPolicy *ReviewPolicy) (domain.RequestCard, error) {
+	c, err := t.card(t.CardID)
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
+	if err := t.populateSingleCardDependencyReadiness(&c); err != nil {
+		return domain.RequestCard{}, err
+	}
+	if t.request.UsesTaskResult() {
+		if cardWS, hasWS, wsErr := loadCardWorkspace(t.ctx, t.tx, c.ID); wsErr != nil {
+			return domain.RequestCard{}, wsErr
+		} else if hasWS {
+			c.Workspace = domainRequestWorkspace(cardWS, true)
+		}
+		if st, hasSt, stErr := loadCardResultStateTx(t.ctx, t.tx, c.ID); stErr != nil {
+			return domain.RequestCard{}, stErr
+		} else if hasSt {
+			cp := st
+			c.ResultState = &cp
+		}
+		b, bErr := t.buildCardReviewBudget(c.ID, reviewPolicy)
+		if bErr != nil {
+			return domain.RequestCard{}, bErr
+		}
+		if b.ReviewRequired || b.ConsumedRounds > 0 || len(b.Grants) > 0 {
+			c.ReviewBudget = &b
+		}
+	}
+	return c, nil
+}
+
+func (t *requestTx) actorCardDependsOn(targetCardID string) (bool, error) {
+	if !observerUUID(t.Actor) || !observerUUID(targetCardID) || !t.request.UsesTaskResult() {
+		return false, nil
+	}
+	actorCard, err := t.card(t.Actor)
+	if err != nil {
+		if isExpectedStaleConflict(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, depID := range actorCard.DependsOn {
+		if depID == targetCardID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (t *requestTx) readCardResults(q RequestQuery) (any, error) {
+	if q.After < 0 || q.Version < 0 {
+		return nil, domain.Invalid("invalid request page")
+	}
+	if _, err := t.card(t.CardID); err != nil {
+		return nil, err
+	}
+	if q.Version > 0 {
+		res, found, err := loadCardResultByVersionTx(t.ctx, t.tx, t.RequestID, t.CardID, q.Version)
+		if err != nil {
+			return nil, err
+		}
+		items := []domain.CardResult{}
+		if found {
+			items = append(items, res)
+		}
+		return struct {
+			Items     []domain.CardResult `json:"items"`
+			NextAfter int64               `json:"next_after,omitempty"`
+		}{Items: items}, nil
+	}
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	all, err := loadCardResultsAfterVersionTx(t.ctx, t.tx, t.RequestID, t.CardID, q.After, limit+1)
+	if err != nil {
+		return nil, err
+	}
+	const envelopeReserve = 256
+	usedBytes := envelopeReserve
+	items := []domain.CardResult{}
+	var nextAfter int64
+	for i, res := range all {
+		raw, err := json.Marshal(res)
+		if err != nil {
+			return nil, err
+		}
+		itemBytes := len(raw) + 1
+		if len(items) == limit || (len(items) > 0 && usedBytes+itemBytes > requestResponseBytes) {
+			nextAfter = items[len(items)-1].ResultVersion
+			break
+		}
+		items = append(items, res)
+		usedBytes += itemBytes
+		if len(items) == limit && i+1 < len(all) {
+			nextAfter = res.ResultVersion
+			break
+		}
+	}
+	return struct {
+		Items     []domain.CardResult `json:"items"`
+		NextAfter int64               `json:"next_after,omitempty"`
+	}{Items: items, NextAfter: nextAfter}, nil
+}
+
+func (t *requestTx) attachShowOwnerFields() error {
+	if t.Actor != domain.RequestOwner {
+		t.request.ProfileOverrides = nil
+		t.request.ActiveCandidateCommit = nil
+		t.request.DeliveryStage = ""
+		return nil
+	}
+	overrides, err := loadRequestProfileOverridesTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	t.request.ProfileOverrides = overrides
+	ccSummary, err := loadOwnerCandidateCommitSummaryTx(t.ctx, t.tx, t.RequestID, domain.IsRequestClosed(t.request.State))
+	if err != nil {
+		return err
+	}
+	t.request.ActiveCandidateCommit = ccSummary
+	t.request.DeliveryStage = ""
+	if t.request.State == "done" && t.request.Result != nil && (t.request.Result.Revision != "" || t.request.UsesTaskResult()) {
+		delivMap, err := loadKanbanDeliveredRequestMapTx(t.ctx, t.tx, []string{t.RequestID})
+		if err != nil {
+			return err
+		}
+		latestRev, err := t.loadDoneDeliveryStageReview()
+		if err != nil {
+			return err
+		}
+		t.request.DeliveryStage = resolveKanbanDoneDeliveryStage(t.request, latestRev, delivMap[t.RequestID])
+	}
+	return nil
+}
+
+func (t *requestTx) loadDoneDeliveryStageReview() (*OverviewReview, error) {
+	if t.request.UsesTaskResult() && t.request.Result != nil && len(t.request.Result.Cards) == 1 && t.request.Result.Revision != "" {
+		byCard, ok, err := loadKanbanCardReviewsMapTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			history := byCard[t.request.Result.Cards[0].CardID]
+			if len(history) > 0 {
+				ov := cardReviewToOverview(history[len(history)-1])
+				return &ov, nil
+			}
+		}
+		return nil, nil
+	}
+	_, latestRevMap, err := loadOverviewReviews(t.ctx, t.tx, []string{t.RequestID})
+	if err != nil {
+		return nil, err
+	}
+	return latestRevMap[t.RequestID], nil
 }
 
 func (t *requestTx) attachShowReviewBudget(hint CandidateRevisionHint, reviewPolicy *ReviewPolicy) error {
@@ -116,33 +293,8 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *Acceptan
 			t.request.PinnedBaseRevision = pinnedRev
 		}
 	}
-	if t.Actor == domain.RequestOwner {
-		overrides, err := loadRequestProfileOverridesTx(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return domain.Request{}, err
-		}
-		t.request.ProfileOverrides = overrides
-		ccSummary, err := loadOwnerCandidateCommitSummaryTx(t.ctx, t.tx, t.RequestID, domain.IsRequestClosed(t.request.State))
-		if err != nil {
-			return domain.Request{}, err
-		}
-		t.request.ActiveCandidateCommit = ccSummary
-		t.request.DeliveryStage = ""
-		if t.request.State == "done" && t.request.Result != nil && t.request.Result.Revision != "" {
-			delivMap, err := loadKanbanDeliveredRequestMapTx(t.ctx, t.tx, []string{t.RequestID})
-			if err != nil {
-				return domain.Request{}, err
-			}
-			_, latestRevMap, err := loadOverviewReviews(t.ctx, t.tx, []string{t.RequestID})
-			if err != nil {
-				return domain.Request{}, err
-			}
-			t.request.DeliveryStage = resolveKanbanDoneDeliveryStage(t.request, latestRevMap[t.RequestID], delivMap[t.RequestID])
-		}
-	} else {
-		t.request.ProfileOverrides = nil
-		t.request.ActiveCandidateCommit = nil
-		t.request.DeliveryStage = ""
+	if err := t.attachShowOwnerFields(); err != nil {
+		return domain.Request{}, err
 	}
 	if err := t.enrichRequestAcceptanceWithHint(&t.request, hint); err != nil {
 		return domain.Request{}, err
@@ -165,6 +317,13 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *Acceptan
 		return domain.Request{}, err
 	}
 	t.request.Progress = &prog
+	if t.request.UsesTaskResult() {
+		tp, err := computeRequestTaskProgressTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return domain.Request{}, err
+		}
+		t.request.TaskProgress = tp
+	}
 	return t.request, nil
 }
 
@@ -223,12 +382,18 @@ func (t *requestTx) pageQuery() (string, []any, error) {
 			append(args, t.CardID), nil
 	case "reviews":
 		return "SELECT rowid,record FROM request_reviews WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	case "card-reviews":
+		if !t.request.UsesTaskResult() {
+			return "", nil, domain.Conflict("per-card reviews require task_result_v1 protocol")
+		}
+		return "SELECT rowid,record FROM card_reviews WHERE request_id=? AND card_id=? AND rowid>? ORDER BY rowid LIMIT ?",
+			append(args, t.CardID), nil
 	default:
 		return "", nil, domain.Invalid("unknown request query")
 	}
 }
 
-func (t *requestTx) enrichCardsPage(items []json.RawMessage) error {
+func (t *requestTx) enrichCardsPage(items []json.RawMessage, reviewPolicy *ReviewPolicy) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -250,11 +415,35 @@ func (t *requestTx) enrichCardsPage(items []json.RawMessage) error {
 	if err != nil {
 		return err
 	}
+	var cardWSMap map[string]RequestWorkspace
+	var cardStateMap map[string]domain.CardResultState
+	if t.request.UsesTaskResult() {
+		cardWSMap, err = loadCardWorkspacesByRequestTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return err
+		}
+		cardStateMap, err = loadCardResultStatesByRequestTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return err
+		}
+	}
 	memo := make(map[string]bool, len(cardsByID))
 	visiting := make(map[string]bool, len(cardsByID))
 	for i := range decoded {
 		c := &decoded[i]
 		c.ShortID = shortIDs[c.ID]
+		if t.request.UsesTaskResult() {
+			if ws, ok := cardWSMap[c.ID]; ok {
+				c.Workspace = domainRequestWorkspace(ws, true)
+			}
+			if st, ok := cardStateMap[c.ID]; ok {
+				cp := st
+				c.ResultState = &cp
+			}
+			if b, bErr := t.buildCardReviewBudget(c.ID, reviewPolicy); bErr == nil && (b.ReviewRequired || b.ConsumedRounds > 0 || len(b.Grants) > 0) {
+				c.ReviewBudget = &b
+			}
+		}
 		t.populateCardDependencyReadiness(c, cardsByID, memo, visiting)
 		encoded, err := json.Marshal(c)
 		if err != nil {
@@ -304,7 +493,7 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 		return out, err
 	}
 	if t.Action == "cards" {
-		if err := t.enrichCardsPage(out.Items); err != nil {
+		if err := t.enrichCardsPage(out.Items, q.ReviewPolicy); err != nil {
 			return out, err
 		}
 	}
@@ -345,7 +534,7 @@ func (t *requestTx) populateCardDependencyReadiness(c *domain.RequestCard, cards
 		case t.request.UsesReviewFlow() && t.request.State == "done":
 			satisfied = ok && dep.State == "done"
 		case t.request.UsesReviewFlow():
-			satisfied = cardAcceptanceValid(depID, cardsByID, memo, visiting)
+			satisfied = cardAcceptanceValidForProtocol(t.request.ProtocolVersion, depID, cardsByID, memo, visiting)
 		default:
 			satisfied = ok && dep.State == "done"
 		}

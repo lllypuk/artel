@@ -669,6 +669,40 @@ func hasTimestampAtOrAfterTx(ctx context.Context, tx *sql.Tx, query string, cuto
 	return false, rows.Err()
 }
 
+func (t *requestTx) validateAskCardReviewIDTx(raw string) (bool, error) {
+	hasCardRev, err := hasTable(t.ctx, t.tx, "card_reviews")
+	if err != nil || !hasCardRev {
+		return false, err
+	}
+	var cardID string
+	err = t.tx.QueryRowContext(t.ctx, "SELECT card_id FROM card_reviews WHERE request_id=? AND id=?", t.RequestID, raw).Scan(&cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	activePause, err := loadActiveCardReviewPauseTx(t.ctx, t.tx, cardID)
+	if err != nil {
+		return true, err
+	}
+	if activePause != nil {
+		return true, domain.Conflict("review-bound decisions are disabled while card review pause is active")
+	}
+	var latestID, latestState string
+	err = t.tx.QueryRowContext(t.ctx, "SELECT id, state FROM card_reviews WHERE request_id=? AND card_id=? ORDER BY round DESC LIMIT 1", t.RequestID, cardID).Scan(&latestID, &latestState)
+	if err != nil {
+		return true, err
+	}
+	if latestID != raw {
+		return true, domain.Conflict("review_id must match the latest review round for this card")
+	}
+	if latestState == string(domain.RequestReviewPassed) {
+		return true, domain.Conflict("review_id cannot reference a passed review round")
+	}
+	return true, nil
+}
+
 func (t *requestTx) validateAskReviewIDTx(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
@@ -679,23 +713,33 @@ func (t *requestTx) validateAskReviewIDTx(raw string) (string, error) {
 	if !observerUUID(raw) {
 		return "", domain.Invalid("canonical review_id UUID required")
 	}
-	activePause, err := loadActiveRequestReviewPauseTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return "", err
+	matchedCardReview := false
+	if t.request.UsesTaskResult() {
+		var err error
+		matchedCardReview, err = t.validateAskCardReviewIDTx(raw)
+		if err != nil {
+			return "", err
+		}
 	}
-	if activePause != nil {
-		return "", domain.Conflict("review-bound decisions are disabled while review pause is active")
-	}
-	var latestID, latestState string
-	err = t.tx.QueryRowContext(t.ctx, "SELECT id, state FROM request_reviews WHERE request_id=? ORDER BY round DESC LIMIT 1", t.RequestID).Scan(&latestID, &latestState)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && latestID != raw) {
-		return "", domain.Conflict("review_id must match the latest review round for this request")
-	}
-	if err != nil {
-		return "", err
-	}
-	if latestState == string(domain.RequestReviewPassed) {
-		return "", domain.Conflict("review_id cannot reference a passed review round")
+	if !matchedCardReview {
+		activePause, err := loadActiveRequestReviewPauseTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return "", err
+		}
+		if activePause != nil {
+			return "", domain.Conflict("review-bound decisions are disabled while review pause is active")
+		}
+		var latestID, latestState string
+		err = t.tx.QueryRowContext(t.ctx, "SELECT id, state FROM request_reviews WHERE request_id=? ORDER BY round DESC LIMIT 1", t.RequestID).Scan(&latestID, &latestState)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && latestID != raw) {
+			return "", domain.Conflict("review_id must match the latest review round for this request")
+		}
+		if err != nil {
+			return "", err
+		}
+		if latestState == string(domain.RequestReviewPassed) {
+			return "", domain.Conflict("review_id cannot reference a passed review round")
+		}
 	}
 	var openDup bool
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(

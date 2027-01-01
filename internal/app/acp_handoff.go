@@ -13,7 +13,7 @@ import (
 // developer turns of review-flow requests. Coordinator turns, legacy requests,
 // and unknown protocols keep the previous finish path.
 func handoffRecoveryCandidate(a *store.ACPAssignment) bool {
-	if a == nil || a.Claim == "" || a.ProtocolVersion != domain.RequestProtocolReviewFlow {
+	if a == nil || a.Claim == "" || !domain.ProtocolUsesReviewFlow(a.ProtocolVersion) {
 		return false
 	}
 	if a.Participant == "" || a.Participant == domain.Coordinator || a.Participant == domain.RequestOwner {
@@ -124,11 +124,17 @@ func (w *ACPWorkers) handoffWorkspaceBindingActual(ctx context.Context, a *store
 	if err != nil || !found || projRow.Archived || projRow.RootPath != a.Workspace {
 		return store.RequestWorkspace{}, false
 	}
-	ws, hasWS, err := w.Database.RequestWorkspace(ctx, a.RequestID)
+	var ws store.RequestWorkspace
+	var hasWS bool
+	if domain.ProtocolUsesTaskResult(a.ProtocolVersion) && a.Participant != domain.Coordinator {
+		ws, hasWS, err = w.Database.CardWorkspace(ctx, a.Participant)
+	} else {
+		ws, hasWS, err = w.Database.RequestWorkspace(ctx, a.RequestID)
+	}
 	if err != nil || !hasWS || ws.State != store.RequestWorkspaceReady {
 		return store.RequestWorkspace{}, false
 	}
-	if ws.ProjectRoot != a.Workspace || ws.RepoCommonDir == "" || ws.Branch != store.RequestWorkspaceBranchPrefix+a.RequestID || ws.Branch != branch {
+	if ws.ProjectRoot != a.Workspace || ws.RepoCommonDir == "" || ws.Branch != ws.ExpectedBranch() || ws.Branch != branch {
 		return store.RequestWorkspace{}, false
 	}
 	return ws, true

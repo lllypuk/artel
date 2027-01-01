@@ -220,6 +220,9 @@ func confirmExternalClosureNoActiveWorkWithOptTx(ctx context.Context, tx *sql.Tx
 	} else if activeChecks {
 		return domain.Conflict("request has active acceptance checks")
 	}
+	if err := confirmNoActiveCardReviewsOrChecksTx(ctx, tx, requestID); err != nil {
+		return err
+	}
 	if activeTechOp, err := hasActiveTechOpTx(ctx, tx, requestID); err != nil {
 		return err
 	} else if activeTechOp {
@@ -239,22 +242,54 @@ func confirmExternalClosureNoActiveWorkWithOptTx(ctx context.Context, tx *sql.Tx
 	return nil
 }
 
+func confirmNoActiveCardReviewsOrChecksTx(ctx context.Context, tx *sql.Tx, requestID string) error {
+	for _, check := range []struct {
+		table, query, msg string
+	}{
+		{"card_reviews", `SELECT EXISTS(SELECT 1 FROM card_reviews WHERE request_id=? AND state IN ('pending','running'))`, "request has active ACP work or a pending or running review"},
+		{"card_acceptance_runs", `SELECT EXISTS(SELECT 1 FROM card_acceptance_runs WHERE request_id=? AND state IN ('queued','running') AND superseded_by='')`, "request has active acceptance checks"},
+	} {
+		exists, err := hasTable(ctx, tx, check.table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		var busy bool
+		if err := tx.QueryRowContext(ctx, check.query, requestID).Scan(&busy); err != nil {
+			return err
+		}
+		if busy {
+			return domain.Conflict(check.msg)
+		}
+	}
+	return nil
+}
+
 func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) error {
 	if err := confirmExternalClosureNoActiveWorkTx(ctx, tx, requestID); err != nil {
 		return err
 	}
 	block := domain.BlockReaction{RequestID: requestID, EventID: eventID}
+	var cardID, checkRunID, checkState string
 	err := tx.QueryRowContext(ctx, `SELECT
  coalesce(json_extract(record,'$.block_source'),''),
  coalesce(json_extract(record,'$.participant'),''),
- coalesce(json_extract(record,'$.review_id'),'')
+ coalesce(json_extract(record,'$.review_id'),''),
+ coalesce(json_extract(record,'$.card_id'),''),
+ coalesce(json_extract(record,'$.check_run_id'),''),
+ coalesce(json_extract(record,'$.check_state'),'')
  FROM request_events WHERE event_id=? AND request_id=? AND kind='work_blocked'`,
-		eventID, requestID).Scan(&block.BlockSource, &block.Participant, &block.ReviewID)
+		eventID, requestID).Scan(&block.BlockSource, &block.Participant, &block.ReviewID, &cardID, &checkRunID, &checkState)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && block.Participant == "") {
 		return domain.Conflict("confirmed event must identify a current blocked assignment")
 	}
 	if err != nil {
 		return err
+	}
+	if block.BlockSource == domain.RequestBlockSourceAcceptanceCheck && cardID != "" && checkRunID != "" && checkState != "" {
+		block.SourceID = cardAcceptanceSourceID(cardID, checkRunID, checkState)
 	}
 	current, err := workBlockReactionSourceActiveTx(ctx, tx, block)
 	if err != nil {

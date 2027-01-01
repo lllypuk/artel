@@ -108,7 +108,7 @@ func seedMCPProjectAndRequest(t *testing.T, s *store.Store, repo string) (string
 		t.Fatal(err)
 	}
 	reqRes, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID, Goal: "MCP sandbox test request",
+		ProjectID: proj.ID, Goal: "MCP sandbox test request", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

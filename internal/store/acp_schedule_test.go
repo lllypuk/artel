@@ -59,7 +59,7 @@ func archiveStoreProject(t *testing.T, s *Store, projectID string) {
 func createStoreRequest(t *testing.T, s *Store, projectID, goal string) string {
 	t.Helper()
 	res, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
-		ProjectID: projectID, Goal: goal,
+		ProjectID: projectID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -44,7 +44,7 @@ func migrateDeliveryGroups(ctx context.Context, tx *sql.Tx, version int) error {
 	if err := ensureDeliveryUnitRefIntentsTableTx(ctx, tx); err != nil {
 		return err
 	}
-	if version < schemaVersion {
+	if version < 49 {
 		if err := backfillDeliveryGroupMigrationsTx(ctx, tx); err != nil {
 			return err
 		}

@@ -8,7 +8,7 @@ import (
 // intermediate acceptance in review_flow_v1 whose transitive dependencies are
 // also validly accepted at the exact pinned version and revision.
 // This mirrors internal/store/card_review.go:cardAcceptanceValid.
-func cardAcceptanceValid(cardID string, cards map[string]domain.RequestCard, memo, visiting map[string]bool) bool {
+func cardAcceptanceValidForProtocol(protocolVersion, cardID string, cards map[string]domain.RequestCard, memo, visiting map[string]bool) bool {
 	if valid, ok := memo[cardID]; ok {
 		return valid
 	}
@@ -16,7 +16,20 @@ func cardAcceptanceValid(cardID string, cards map[string]domain.RequestCard, mem
 		return false
 	}
 	c, ok := cards[cardID]
-	if !ok || !c.HasValidAcceptance() || !domain.ValidGitRevision(c.Revision) {
+	if !ok {
+		memo[cardID] = false
+		return false
+	}
+	if domain.ProtocolUsesTaskResult(protocolVersion) {
+		if !c.HasValidTaskResultAcceptance() {
+			memo[cardID] = false
+			return false
+		}
+		if (c.Spec == nil || c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindGit) && !domain.ValidGitRevision(c.Revision) {
+			memo[cardID] = false
+			return false
+		}
+	} else if !c.HasValidAcceptance() || !domain.ValidGitRevision(c.Revision) {
 		memo[cardID] = false
 		return false
 	}
@@ -32,7 +45,7 @@ func cardAcceptanceValid(cardID string, cards map[string]domain.RequestCard, mem
 		pinned[d.CardID] = d
 	}
 	for _, depID := range c.DependsOn {
-		if !cardAcceptanceValid(depID, cards, memo, visiting) {
+		if !cardAcceptanceValidForProtocol(protocolVersion, depID, cards, memo, visiting) {
 			memo[cardID] = false
 			return false
 		}
@@ -57,9 +70,9 @@ func cardDependencyReady(protocolVersion string, card domain.RequestCard, depID 
 	case domain.RequestProtocolLegacy:
 		dep, ok := cards[depID]
 		return ok && dep.State == "done"
-	case domain.RequestProtocolReviewFlow:
+	case domain.RequestProtocolReviewFlow, domain.RequestProtocolTaskResult:
 		visiting := map[string]bool{card.ID: true}
-		return cardAcceptanceValid(depID, cards, memo, visiting)
+		return cardAcceptanceValidForProtocol(protocolVersion, depID, cards, memo, visiting)
 	default:
 		return false
 	}
@@ -74,7 +87,7 @@ func cardWorkStageRunnable(protocolVersion string, c domain.RequestCard) bool {
 	if (c.State == "planned" || c.State == "development") && !c.InConsultation() {
 		return true
 	}
-	return protocolVersion == domain.RequestProtocolReviewFlow &&
+	return domain.ProtocolUsesReviewFlow(protocolVersion) &&
 		domain.CardReviewStage(c.State) &&
 		c.ReviewStatus == domain.CardReviewStatusReworkRequested
 }

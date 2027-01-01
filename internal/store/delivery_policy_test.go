@@ -18,8 +18,9 @@ func setupClosedDeliveryRequest(t *testing.T, s *Store, goal string) (projectID,
 	proj, _ := seed(t, s)
 	projectID = proj.ID
 	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: projectID,
-		Goal:      goal,
+		ProjectID:       projectID,
+		Goal:            goal,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatalf("create request: %v", err)

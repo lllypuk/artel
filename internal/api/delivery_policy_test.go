@@ -129,7 +129,7 @@ func setupClosedAPIRequest(t *testing.T, s *store.Store, h http.Handler, repoDir
 	}
 
 	reqBody := doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":`+jsonQuote(t, proj.ID)+`,"goal":`+jsonQuote(t, goal)+`}`,
+		`{"project_id":`+jsonQuote(t, proj.ID)+`,"goal":`+jsonQuote(t, goal)+`,"protocol_version":"review_flow_v1"}`,
 		uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusOK)
 	var req domain.Request
 	if err := json.Unmarshal(reqBody, &req); err != nil {

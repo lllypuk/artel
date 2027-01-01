@@ -45,7 +45,7 @@ func TestRequestMigrationNeverEnrollsManualWork(t *testing.T) {
 func TestRequestMessageReceiptRollback(t *testing.T) {
 	s := openTest(t)
 	p, _ := seed(t, s)
-	result, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: "owner"}, uuid.NewV4().String(), RequestInput{ProjectID: p.ID, Goal: "goal"})
+	result, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: "owner"}, uuid.NewV4().String(), RequestInput{ProjectID: p.ID, Goal: "goal", ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestRequestClosePinsSingleCardRevision(t *testing.T) {
 		return result.Body
 	}
 	var r domain.Request
-	if err := json.Unmarshal(mutate("create", RequestInput{ProjectID: p.ID, Goal: "single change"}), &r); err != nil {
+	if err := json.Unmarshal(mutate("create", RequestInput{ProjectID: p.ID, Goal: "single change", ProtocolVersion: domain.RequestProtocolReviewFlow}), &r); err != nil {
 		t.Fatal(err)
 	}
 	target.RequestID = r.ID
@@ -156,7 +156,7 @@ func TestCardMoveRoleBypassAndReturnFromDone(t *testing.T) {
 	s := openTest(t)
 	p, _ := seed(t, s)
 	createRes, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
-		ProjectID: p.ID, Goal: "role enforcement and done return",
+		ProjectID: p.ID, Goal: "role enforcement and done return", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -305,7 +305,7 @@ func seedReadyRequestForClose(t *testing.T, s *Store, projectID, sha string) (st
 	t.Helper()
 	var r domain.Request
 	res, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
-		ProjectID: projectID, Goal: "Подготовить итог запроса",
+		ProjectID: projectID, Goal: "Подготовить итог запроса", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil || json.Unmarshal(res.Body, &r) != nil {
 		t.Fatalf("create request: %v", err)
@@ -447,7 +447,7 @@ func TestRequestCloseSummaryValidationIdempotencyAndLegacyRead(t *testing.T) {
 func setupReviewFlowRequest(t *testing.T, s *Store, projectID, goal string) string {
 	t.Helper()
 	res, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
-		ProjectID: projectID, Goal: goal,
+		ProjectID: projectID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

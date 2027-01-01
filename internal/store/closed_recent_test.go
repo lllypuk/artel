@@ -63,7 +63,7 @@ func TestClosedRecentBoundariesAllTerminalStatesAndBeforeLimit(t *testing.T) {
 
 	// Open parent with a done card: tier 1 MUST NEVER be filtered.
 	openRes, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "open parent with done card",
+		ProjectID: proj.ID, Goal: "open parent with done card", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

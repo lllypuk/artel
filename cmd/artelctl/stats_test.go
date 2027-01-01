@@ -25,7 +25,7 @@ func setupStatsCLIScenario(t *testing.T, h *cliResultHarness) (req domain.Reques
 	t.Helper()
 	initCLIGitRepo(t, h.project.RootPath)
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
-	created, _ := h.call(t, 0, "requests", "create", "--project", h.project.ID, "--goal", "Stats CLI test")
+	created, _ := h.call(t, 0, "requests", "create", "--project", h.project.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "Stats CLI test")
 	if err := json.Unmarshal([]byte(created), &req); err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func seedStatsValidationBaselines(t *testing.T) statsValidationBaselines {
 	createRes, err := s.MutateRequest(t.Context(), store.RequestTarget{
 		Action: "create", Actor: domain.RequestOwner,
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID, Goal: "Stats response validation",
+		ProjectID: proj.ID, Goal: "Stats response validation", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

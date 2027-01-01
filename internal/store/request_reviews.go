@@ -58,6 +58,8 @@ func (p ReviewPolicy) normalized() ReviewPolicy {
 // one isolated revmux round.
 type ClaimedReview struct {
 	Review        domain.RequestReview
+	CardID        string
+	ResultVersion int64
 	ProjectID     string
 	ProjectRoot   string
 	Workspace     RequestWorkspace
@@ -595,6 +597,16 @@ func resolveReviewBaseRevisionTx(
 	history []domain.RequestReview,
 ) (string, error) {
 	scope := strings.TrimSpace(in.ReviewScope)
+	if scope == "integration" {
+		var proto string
+		if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", requestID).Scan(&proto); err != nil {
+			return "", err
+		}
+		if !domain.ProtocolUsesTaskResult(proto) {
+			return "", domain.Invalid("review_scope=integration is only supported for task_result_v1 requests")
+		}
+		return ws.BaseRevision, nil
+	}
 	if scope != "" && scope != "request" && scope != "chain" {
 		return "", domain.Invalid("review_scope must be request or chain")
 	}
@@ -1624,6 +1636,34 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 	return s.RecoverReviewsWithMaxRounds(ctx, nil)
 }
 
+func loadRunningRequestReviewsForRecoveryTx(ctx context.Context, tx *sql.Tx) ([]reconciledReviewRow, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT rv.record, r.project_id, rv.max_rounds
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id = rv.request_id
+ WHERE rv.state='running'
+   AND `+requestSupportedProtocolSQL+`
+ ORDER BY rv.rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var interrupted []reconciledReviewRow
+	for rows.Next() {
+		var raw []byte
+		var projectID string
+		var rowMaxRounds int
+		if err := rows.Scan(&raw, &projectID, &rowMaxRounds); err != nil {
+			return nil, err
+		}
+		var rv domain.RequestReview
+		if err := json.Unmarshal(raw, &rv); err != nil {
+			return nil, err
+		}
+		interrupted = append(interrupted, reconciledReviewRow{review: rv, projectID: projectID, rowMaxRounds: rowMaxRounds})
+	}
+	return interrupted, rows.Err()
+}
+
 // RecoverReviewsWithMaxRounds reconciles running review rounds across a daemon
 // restart using live configured per-project max_rounds when available (falling
 // back to each review's persisted max_rounds or DefaultReviewMaxRounds).
@@ -1637,36 +1677,8 @@ func (s *Store) RecoverReviewsWithMaxRounds(ctx context.Context, projectMaxRound
 	if err != nil || !hasReviews {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT rv.record, r.project_id, rv.max_rounds
- FROM request_reviews rv
- JOIN work_requests r ON r.id = rv.request_id
- WHERE rv.state='running'
-   AND `+requestSupportedProtocolSQL+`
- ORDER BY rv.rowid`)
+	interrupted, err := loadRunningRequestReviewsForRecoveryTx(ctx, tx)
 	if err != nil {
-		return err
-	}
-	var interrupted []reconciledReviewRow
-	for rows.Next() {
-		var raw []byte
-		var projectID string
-		var rowMaxRounds int
-		if err := rows.Scan(&raw, &projectID, &rowMaxRounds); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		var rv domain.RequestReview
-		if err := json.Unmarshal(raw, &rv); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		interrupted = append(interrupted, reconciledReviewRow{review: rv, projectID: projectID, rowMaxRounds: rowMaxRounds})
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1709,6 +1721,9 @@ func (s *Store) RecoverReviewsWithMaxRounds(ctx context.Context, projectMaxRound
 		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewInterrupted, blockParticipant); err != nil {
 			return err
 		}
+	}
+	if err := recoverCardReviewsTx(ctx, tx, s.CallbackClients(), projectMaxRounds); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1766,9 +1781,6 @@ func (s *Store) ReconcileUnservicedReviewsWithMaxRounds(ctx context.Context, ser
 	if err != nil {
 		return err
 	}
-	if len(unserviced) == 0 {
-		return nil
-	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, row := range unserviced {
 		rv, exhausted, err := applyStartupReconciledReviewDiagnostic(ctx, tx, row, projectMaxRounds, domain.RequestReviewDiagnostic{
@@ -1812,6 +1824,9 @@ func (s *Store) ReconcileUnservicedReviewsWithMaxRounds(ctx context.Context, ser
 		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewError, blockParticipant); err != nil {
 			return err
 		}
+	}
+	if err := reconcileUnservicedCardReviewsTx(ctx, tx, s.CallbackClients(), servicedProjects, projectMaxRounds); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

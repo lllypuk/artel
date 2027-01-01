@@ -262,14 +262,14 @@ func (m Manager) verifyActivityBinding(ctx context.Context, binding store.Reques
 	if binding.State != store.RequestWorkspaceReady {
 		return VerifiedWorkspace{}, ErrWorkspaceNotReady
 	}
-	if !canonicalUUID(binding.RequestID) || binding.Branch != store.RequestWorkspaceBranchPrefix+binding.RequestID || !validAnyCommitSHA(binding.BaseRevision) {
+	if !validWorkspaceBindingIdentity(binding) || !validAnyCommitSHA(binding.BaseRevision) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: invalid workspace binding metadata", ErrInvalidInput)
 	}
 	worktreesRoot, err := worktreesRootPath(m.DataDir)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	if binding.WorktreePath != filepath.Join(worktreesRoot, binding.RequestID) {
+	if binding.WorktreePath != filepath.Join(worktreesRoot, binding.ExpectedWorktreeDirName()) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: binding worktree path mismatch", ErrWorkspaceReplaced)
 	}
 	if err := rejectPathOverlaps(worktreesRoot, binding.WorktreePath, m.DataDir, binding.ProjectRoot, binding.RepoCommonDir, m.ForbiddenRoots); err != nil {

@@ -232,7 +232,7 @@ func runConcurrentCreatesV45(t *testing.T, s *Store, p1ID, p2ID string) []domain
 				projID = p2ID
 			}
 			res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-				ProjectID: projID, Goal: "concurrent goal",
+				ProjectID: projID, Goal: "concurrent goal", ProtocolVersion: domain.RequestProtocolReviewFlow,
 			})
 			if err != nil {
 				errs[idx] = err
@@ -409,7 +409,7 @@ func TestV45ShortIDCreateFollowUpConcurrencyReplayAndTerminalClosedAt(t *testing
 	ids := runConcurrentCreatesV45(t, s, p1.ID, p2.ID)
 
 	createKey := uuid.NewV4().String()
-	createIn := RequestInput{ProjectID: p1.ID, Goal: "replay create"}
+	createIn := RequestInput{ProjectID: p1.ID, Goal: "replay create", ProtocolVersion: domain.RequestProtocolReviewFlow}
 	res1, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, createKey, createIn)
 	if err != nil {
 		t.Fatal(err)
@@ -573,6 +573,7 @@ func TestKanbanDeliveryStageVerificationAndAttachFixSuperseded(t *testing.T) {
 		res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
 			ProjectID:        proj.ID,
 			Goal:             goal,
+			ProtocolVersion:  domain.RequestProtocolReviewFlow,
 			FlowTargetBranch: targetBranch,
 		})
 		if err != nil {

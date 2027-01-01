@@ -135,7 +135,7 @@ func TestRequestResultAndNotificationDetailsTextModeCLI(t *testing.T) {
 	}
 
 	var req domain.Request
-	reqOut, _ := callRequestsCLI(t, 0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Итог по нескольким карточкам")
+	reqOut, _ := callRequestsCLI(t, 0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "Итог по нескольким карточкам")
 	if err := json.Unmarshal([]byte(reqOut), &req); err != nil {
 		t.Fatal(err)
 	}

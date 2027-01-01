@@ -166,7 +166,7 @@ func (e *testBlockEnv) createReviewBlockedRequest(goal string) (reqID, reviewID 
 	ctx := e.t.Context()
 	var req domain.Request
 	e.callJSON(e.ownerToken, "", http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
-		"project_id": e.projectID, "goal": goal,
+		"project_id": e.projectID, "goal": goal, "protocol_version": domain.RequestProtocolReviewFlow,
 	}, &req)
 	path := "/acp/v1/requests/" + req.ID
 

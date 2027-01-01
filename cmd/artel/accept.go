@@ -12,6 +12,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/tui"
 )
 
 const acceptUsageText = `Использование: artel accept N [--root PATH] [--endpoint URL] [--token-file PATH]
@@ -19,7 +20,9 @@ const acceptUsageText = `Использование: artel accept N [--root PATH
 Строго read-only команда: проверяет локальный Git-репозиторий (совпадение репо,
 чистоту рабочего дерева, наличие объектов ревизии, соотношение с HEAD) и печатает
 точную Git-команду слияния по полному неизменяемому SHA.
-Принятие выполняется на уровне запроса #N (номер отдельной карточки отклоняется).
+В task_result_v1 принимает отдельную карточку #N (локальный Git-результат или
+артефакт без слияния Git; для многозадачного запроса подсказывает команды по задачам).
+В review_flow_v1 принятие выполняется на уровне запроса #N (номер карточки отклоняется).
 Никогда не изменяет checkout, не пишет .git/index и не делает git push.`
 
 func runReadOnlyGitNoLock(ctx context.Context, dir string, gitArgs ...string) (string, int, error) {
@@ -91,13 +94,29 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintf(errOut, "artel accept: %v\n", err)
 		return 1
 	}
-	if isCardRef(ref) {
-		return printAcceptRejectedForCard(errOut, ref, *root, *endpoint, *tokenFile)
-	}
+	return dispatchAcceptRef(ctx, client, ref, *root, *endpoint, *tokenFile, out, errOut)
+}
+
+func dispatchAcceptRef(
+	ctx context.Context,
+	client *artelClient,
+	ref domain.RequestNumberLookup,
+	root, endpoint, tokenFile string,
+	out, errOut io.Writer,
+) int {
 	var req domain.Request
 	if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID, &req); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel accept: %v\n", err)
 		return 1
+	}
+	if isCardRef(ref) {
+		if !req.UsesTaskResult() {
+			return printAcceptRejectedForCard(errOut, ref, root, endpoint, tokenFile)
+		}
+		return acceptTaskResultCard(ctx, client, root, ref, req, out, errOut)
+	}
+	if req.UsesTaskResult() && req.State == "done" && (req.Result == nil || !isHexRevision(req.Result.Revision)) {
+		return printAcceptMultiTaskRequestHint(ctx, client, ref, req, root, endpoint, tokenFile, errOut)
 	}
 	if req.State != "done" || req.Result == nil || !isHexRevision(req.Result.Revision) {
 		_, _ = fmt.Fprintf(errOut, "artel accept: задача %s не завершена с проверенной ревизией (state=%s)\n", formatRefLabel(ref), req.State)
@@ -106,7 +125,7 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 	var chain domain.RequestChain
 	chainErr := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID+"/chain", &chain)
 
-	workDir := *root
+	workDir := root
 	if workDir == "" {
 		var wdErr error
 		workDir, wdErr = os.Getwd()
@@ -130,6 +149,99 @@ func printAcceptRejectedForCard(errOut io.Writer, ref domain.RequestNumberLookup
 	}
 	_, _ = fmt.Fprintf(errOut, "artel accept: #%d — карточка запроса %s; принятие сливает весь запрос целиком. Выполните:\n  %s -- %s\n",
 		ref.ShortID, formatParentRequestLabel(ref), prefix, shellQuote(parentRequestCLIArg(ref)))
+	return 1
+}
+
+func acceptTaskResultCard(
+	ctx context.Context,
+	client *artelClient,
+	root string,
+	ref domain.RequestNumberLookup,
+	req domain.Request,
+	out, errOut io.Writer,
+) int {
+	var card domain.RequestCard
+	if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID+"/cards/"+ref.CardID, &card); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel accept: %v\n", err)
+		return 1
+	}
+	if card.ResultState == nil || card.ResultState.AcceptanceState != domain.CardAcceptanceStateAccepted || card.ResultState.AcceptedResultVersion < 1 {
+		_, _ = fmt.Fprintf(errOut, "artel accept: задача %s ещё не принята (state=%s)\n", formatRefLabel(ref), card.State)
+		return 1
+	}
+	var resPage struct {
+		Items []domain.CardResult `json:"items"`
+	}
+	if err := client.getJSON(ctx, fmt.Sprintf("/acp/v1/requests/%s/cards/%s/results?version=%d", ref.RequestID, ref.CardID, card.ResultState.AcceptedResultVersion), &resPage); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel accept: %v\n", err)
+		return 1
+	}
+	var accepted *domain.CardResult
+	for i := range resPage.Items {
+		if resPage.Items[i].ResultVersion == card.ResultState.AcceptedResultVersion {
+			accepted = &resPage.Items[i]
+			break
+		}
+	}
+	if accepted == nil {
+		_, _ = fmt.Fprintf(errOut, "artel accept: принятая версия результата v%d для задачи %s не найдена\n", card.ResultState.AcceptedResultVersion, formatRefLabel(ref))
+		return 1
+	}
+	if accepted.DeliverableKind == domain.DeliverableKindArtifact {
+		_, _ = fmt.Fprintf(out, "Задача %s принята как артефакт (v%d, id=%s, sha256=%s) — слияние Git не требуется.\n",
+			formatRefLabel(ref), accepted.ResultVersion, accepted.ArtifactID, accepted.ArtifactDigest)
+		return 0
+	}
+	if !isHexRevision(accepted.HeadRevision) {
+		_, _ = fmt.Fprintf(errOut, "artel accept: задача %s не имеет проверенной Git-ревизии\n", formatRefLabel(ref))
+		return 1
+	}
+	workDir := root
+	if workDir == "" {
+		var wdErr error
+		workDir, wdErr = os.Getwd()
+		if wdErr != nil {
+			_, _ = fmt.Fprintln(errOut, "artel accept: не удалось определить текущий каталог")
+			return 1
+		}
+	}
+	synthReq := req
+	synthReq.Result = &domain.RequestResult{Revision: accepted.HeadRevision}
+	synthReq.Workspace = &domain.RequestWorkspace{BaseRevision: accepted.BaseRevision, Branch: accepted.Branch}
+	code := inspectCheckoutAndPrintAcceptCommand(ctx, client, workDir, ref, synthReq, domain.RequestChain{}, nil, out, errOut)
+	if code == 0 && card.ResultState.DeliveryTarget == domain.DeliveryTargetMR && card.ResultState.PublicationState != domain.CardPublicationStatePublished {
+		_, _ = fmt.Fprintf(out, "Статус публикации MR: %s (результат принят локально, MR ещё не опубликован).\n", card.ResultState.PublicationState)
+	}
+	return code
+}
+
+func printAcceptMultiTaskRequestHint(
+	ctx context.Context,
+	client *artelClient,
+	ref domain.RequestNumberLookup,
+	req domain.Request,
+	root, endpoint, tokenFile string,
+	errOut io.Writer,
+) int {
+	var cardsPage struct {
+		Items []domain.RequestCard `json:"items"`
+	}
+	_ = client.getJSON(ctx, "/acp/v1/requests/"+req.ID+"/cards?limit=50", &cardsPage)
+	var flags []string
+	if root != "" {
+		flags = append(flags, "--root", shellQuote(root))
+	}
+	flags = appendConnectionRecoveryFlags(flags, endpoint, tokenFile)
+	prefix := "artel accept"
+	if len(flags) > 0 {
+		prefix += " " + strings.Join(flags, " ")
+	}
+	_, _ = fmt.Fprintf(errOut, "artel accept: запрос %s состоит из нескольких независимых задач; примите нужные задачи отдельно:\n", formatRefLabel(ref))
+	for _, c := range cardsPage.Items {
+		if c.ShortID > 0 {
+			_, _ = fmt.Fprintf(errOut, "  %s -- %d   # %s\n", prefix, c.ShortID, tui.SanitizeInline(c.Title))
+		}
+	}
 	return 1
 }
 

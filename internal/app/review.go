@@ -159,7 +159,12 @@ func (w *ACPWorkers) finishReviewDirect(ctx context.Context, claimed *store.Clai
 	if err := w.checkAdmission(); err != nil {
 		return err
 	}
-	_, err := w.Database.FinishReview(ctx, claimed, finish, maxRounds)
+	var err error
+	if claimed.CardID != "" {
+		_, err = w.Database.FinishCardReview(ctx, claimed, finish, maxRounds)
+	} else {
+		_, err = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
+	}
 	if errors.Is(err, store.ErrReviewClaimMismatch) {
 		return nil
 	}
@@ -381,14 +386,27 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 	if finish.State != domain.RequestReviewPassed {
 		return w.finishReviewDirect(ctx, claimed, finish, maxRounds)
 	}
+	return w.finishPassedReviewWithVerify(ctx, workspaces, claimed, finish, maxRounds)
+}
 
+func (w *ACPWorkers) finishPassedReviewWithVerify(
+	ctx context.Context,
+	workspaces *RequestWorkspaces,
+	claimed *store.ClaimedReview,
+	finish store.ReviewFinish,
+	maxRounds int,
+) error {
 	var storeErr error
 	verifyErr, lockErr := workspaces.FinishVerifiedReview(ctx, claimed.Workspace, claimed.Review.HeadRevision, claimed.Review.Cards, func() error {
 		if err := w.checkAdmission(); err != nil {
 			storeErr = err
 			return err
 		}
-		_, storeErr = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
+		if claimed.CardID != "" {
+			_, storeErr = w.Database.FinishCardReview(ctx, claimed, finish, maxRounds)
+		} else {
+			_, storeErr = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
+		}
 		return storeErr
 	})
 	if ctx.Err() != nil {

@@ -557,27 +557,40 @@ func formatClosedKanbanDeliveryLine(stage string) (string, string) {
 	}
 }
 
-func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
-	if item.UnknownProtocol {
-		return "Неподдерж. протокол", ansiYellow
-	}
-	if item.ClosedExternal {
-		return "Закрыт извне", ansiDim
-	}
-	if item.RequestState == domain.RequestPlanRejected {
-		return "Отклонён", ansiDim
-	}
-	if domain.IsRequestClosed(item.RequestState) {
+func formatTaskTerminalPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string, bool) {
+	switch {
+	case item.UnknownProtocol:
+		return "Неподдерж. протокол", ansiYellow, true
+	case item.ClosedExternal:
+		return "Закрыт извне", ansiDim, true
+	case item.RequestState == domain.RequestPlanRejected:
+		return "Отклонён", ansiDim, true
+	case domain.IsRequestClosed(item.RequestState):
 		if item.Running != nil {
-			return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
+			return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen, true
 		}
-		return formatClosedKanbanDeliveryLine(item.DeliveryStage)
+		line, style := formatClosedKanbanDeliveryLine(item.DeliveryStage)
+		return line, style, true
+	default:
+		return "", "", false
+	}
+}
+
+func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
+	if line, style, ok := formatTaskTerminalPrimaryLine(item, fetchedAt, now); ok {
+		return line, style
 	}
 	if item.Running != nil {
 		return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
 	}
 	if item.Blocked != nil {
+		if item.ReviewBudget != nil && item.ReviewBudget.Exhausted && item.Blocked.BlockSource == domain.RequestBlockSourceReview {
+			return fmt.Sprintf("Блок (ревью %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
+		}
 		return fmt.Sprintf("Блок (%s): %s", shortRoleRU(item.Blocked.Role), blockerKindRU(item.Blocked.BlockerKind)), ansiRed
+	}
+	if item.CardResultState != nil && item.BoardStage == "done" && item.CardResultState.AcceptedResultVersion > 0 {
+		return fmt.Sprintf("Принято (v%d)", item.CardResultState.AcceptedResultVersion), ansiBoldGrn
 	}
 	if item.ActiveReview != nil {
 		return fmt.Sprintf("Ревью r%d: %s", item.ActiveReview.Round, compactReviewStateRU(item.ActiveReview.State)), ansiCyan
@@ -588,28 +601,28 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	if item.OpenQuestions > 0 {
 		return fmt.Sprintf("Вопрос владельцу (%d)", item.OpenQuestions), ansiYellow
 	}
-	if item.ActiveTechOp != nil {
+	return formatTaskIdlePrimaryLine(item, fetchedAt, now)
+}
+
+func formatTaskIdlePrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
+	switch {
+	case item.ActiveTechOp != nil:
 		return fmt.Sprintf("%s a%d: %s", techOpKindRU(item.ActiveTechOp.Kind), item.ActiveTechOp.AttemptNo, techOpStatusRU(item.ActiveTechOp.Status)), ansiYellow
-	}
-	if item.Queued != nil {
+	case item.Queued != nil:
 		return fmt.Sprintf("Очередь (%s) · %s", shortRoleRU(item.Queued.Role), compactQueueReasonRU(item.Queued.QueueReason)), ansiYellow
-	}
-	if item.UnknownStage {
+	case item.UnknownStage:
 		return "Неизвестная стадия", ansiYellow
-	}
-	if item.CardReviewStatus != "" {
+	case item.CardReviewStatus != "":
 		return formatCardReviewPrimaryLine(item)
-	}
-	if item.BoardStage == "delivery" {
+	case item.BoardStage == "delivery":
 		return "Поставка: " + stageDetailRU(item.StageDetail), ansiCyan
-	}
-	if item.InConsultation {
+	case item.InConsultation:
 		return "Консультация до старта", ansiCyan
-	}
-	if item.RequestRunning != nil {
+	case item.RequestRunning != nil:
 		return "Запрос: " + formatCompactRunning(item.RequestRunning, fetchedAt, now), ansiDim
+	default:
+		return kanbanBoardStageRU(item.BoardStage), ansiDim
 	}
-	return kanbanBoardStageRU(item.BoardStage), ansiDim
 }
 
 func formatCardReviewPrimaryLine(item store.KanbanTaskItem) (string, string) {

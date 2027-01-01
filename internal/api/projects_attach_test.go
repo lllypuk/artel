@@ -457,7 +457,7 @@ func seedFinishedConsumedRequest(t *testing.T, s *store.Store, projectID, head s
 	}
 	var req domain.Request
 	if err := json.Unmarshal(mustMut(store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, store.RequestInput{
-		ProjectID: projectID, Goal: "Finished historical HTTP request",
+		ProjectID: projectID, Goal: "Finished historical HTTP request", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	}).Body, &req); err != nil {
 		t.Fatal(err)
 	}

@@ -1820,7 +1820,7 @@ func cardDependenciesReady(req domain.Request, c ovCardInfo, cards map[string]ov
 		memo := make(map[string]bool, len(domainCards))
 		visiting := make(map[string]bool, len(domainCards))
 		for _, depID := range c.dependsOn {
-			if !cardAcceptanceValid(depID, domainCards, memo, visiting) {
+			if !cardAcceptanceValidForProtocol(req.ProtocolVersion, depID, domainCards, memo, visiting) {
 				return false
 			}
 		}

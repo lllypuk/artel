@@ -199,7 +199,7 @@ func assertV46ReopenVacuumAndPostUpgrade(t *testing.T, dbPath string) {
 	defer func() { _ = s2.Close() }()
 	proj := mustCreateProject(t, s2, "v46-after")
 	rRes, err := s2.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "Post-upgrade request",
+		ProjectID: proj.ID, Goal: "Post-upgrade request", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -430,7 +430,7 @@ func TestV46DirectSkipUnifiedProjectionsReplayAndConcurrency(t *testing.T) {
 
 	// 2. Coordinator request gets #2 (proving direct did NOT burn #2).
 	coordRes, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "Team goal", ExecutionMode: domain.ExecutionModeCoordinator,
+		ProjectID: proj.ID, Goal: "Team goal", ExecutionMode: domain.ExecutionModeCoordinator, ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

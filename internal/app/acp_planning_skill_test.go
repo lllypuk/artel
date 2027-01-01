@@ -197,8 +197,9 @@ func (h *planningSkillHarness) createRequestForProject(projectID, goal string) s
 		Actor:  domain.RequestOwner,
 		Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: projectID,
-		Goal:      goal,
+		ProjectID:       projectID,
+		Goal:            goal,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		h.t.Fatal(err)

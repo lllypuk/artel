@@ -519,7 +519,10 @@ func (s *State) handleKanbanTasksActionKey(t *KanbanTasksState, k Key) (Action, 
 		return s.openInboxView(), true
 	case matchRune(k, "dDвВ"):
 		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
-			if task, _, ok := t.selectedKanbanActionTarget(); ok {
+			if task, isTreeParent, ok := t.selectedKanbanActionTarget(); ok {
+				if !isTreeParent && task.CardID != nil && *task.CardID != "" && domain.ProtocolUsesTaskResult(task.ProtocolVersion) {
+					return s.openCardDiff(task.RequestID, *task.CardID, task.DisplayShortID(), task.Title, task.ProjectName), true
+				}
 				return s.openRequestDiff(task.RequestID, task.RequestShortID, task.ProjectName), true
 			}
 		}

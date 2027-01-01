@@ -86,11 +86,17 @@ with those paths once the old process has exited. Upgrade `arteld`,
 original binaries and a backup of the stopped daemon's data and credential
 paths until you have checked `artelctl status --json`, `snapshot --json`
 and your bindings on the updated pair. When upgrading across schema **v36** (`review_flow_v1`),
-**v37** (flow tables), **v38** (ACP handoff recovery tables), **v39** (acceptance checks, including an FK-safe `block_reactions` rebuild), **v40** (follow-up continuations and worktree cleanup, including an FK-safe `request_workspaces` rebuild), and **v41** (optional `Request` plan approval proposals/research attempts and `plan_*` events), existing clean databases
+**v37** (flow tables), **v38** (ACP handoff recovery tables), **v39** (acceptance checks, including an FK-safe `block_reactions` rebuild), **v40** (follow-up continuations and worktree cleanup, including an FK-safe `request_workspaces` rebuild), **v41** (optional `Request` plan approval proposals/research attempts and `plan_*` events), and through **v50** (`task_result_v1` per-task workspaces, immutable `card_results`, per-card `card_reviews`/`card_review_grants`/`card_review_pauses`/`card_acceptance_runs`/`card_deliveries`, `projects.workspace_mode`, and card-scoped `request_events`), existing clean databases
 upgrade in place without rewriting historical request outcomes or backfilling prior
-rows; older binaries fail closed against newer schemas (v36–v41), and
+rows; older binaries fail closed against newer schemas, and
 rolling back requires restoring the pre-upgrade backup together with the
-matching older binaries. The operating system
+matching older binaries. New `coordinator`-mode requests default to **`task_result_v1`**
+(requiring a `TaskSpec` on `add-card` and isolating each task's branch `artel/task/<card-id>`,
+immutable `CardResult`, review budget, checks, and MR publication boundary; `direct`-mode
+requests and explicit `protocol_version: "review_flow_v1"` / historical requests retain
+`review_flow_v1` semantics). Non-code artifact projects can be registered with
+`artelctl projects register --workspace-mode none` (`deliverable_kind: "artifact"` without
+Git or `revmux`). The operating system
 releases the locks when the process exits. Leave the lock files in place.
 
 ## Isolated CLI example
@@ -632,7 +638,9 @@ To upgrade an **existing** project that was previously registered in `"coordinat
 - Requirement latching and visibility: `review_required` in `WorkRequest` responses reflects the effective policy (`true` if latched or `project.review_mode == "revmux"`) while open, and the latched value once closed. Starting a request latches `review_required=1` when `review_mode == "revmux"`; downgrading the project or omitting `--acp-config` later never waives the check on `close`.
 - Fail-closed worker boundaries: if a project with mandatory review lacks `projects.<id>.review` in `--acp-config`, `request-review` returns HTTP 409 (`conflict`), startup reconciles any saved `pending` review rounds to `error` with an owner notice, and `close` stays blocked (`409`).
 - Outcome rules: only a valid JSON report with `gate_passed: true`, `gating_count: 0`, complete `sources` (`reported == expected`), and empty `sources.degraded` passes (exit code `1` with minor-only findings is valid). A `degraded` round blocks `close`, notifies the owner, and wakes the coordinator, who may request one explicit retry with `--retry-of REVIEW_ID` within `max_rounds`. After `error` or `interrupted`, inspect the last round and send the coordinator an owner message before an explicit retry. The retry uses a fresh revmux task because the previous task may already have archived a passing report.
-- The total round budget applies across all tasks for a request (configured base `max_rounds` 1–5, default 3). An owner message cannot reset it. At exhaustion, inspect `artelctl requests review-budget --request "$REQ"`; without restarting `arteld`, the owner may grant up to 3 explicit bounded `+1` continuations via `artelctl requests review-continue` (effective per-request ceiling up to 8 rounds) on a newly verified revision or latest incomplete round, or close an externally completed request via `artelctl requests close-external`. A failed gate still prevents normal `close`.
+- Review round budgets and recovery depend on the request protocol:
+  - Under the default **`task_result_v1`** protocol (new `coordinator`-mode requests), each task card has its own isolated round budget (`max_rounds` 1–5, default 3) plus up to 3 explicit owner `+1` grants (effective ceiling up to 8 per card) without affecting sibling tasks. At card exhaustion, inspect `artelctl requests review-budget --request "$REQ" --card "$CARD"` and grant `+1` via `artelctl requests review-continue --request "$REQ" --card "$CARD" --expected-result-version "$VER" --revision "$SHA" --verification "..." --reason "..."` (or pause that card via `review-pause --card "$CARD"`). Retrieve immutable card deliverables (including non-Git artifacts) via `artelctl requests card-results --request "$REQ" --card "$CARD" [--after N --limit M | --version V]`.
+  - Under **`review_flow_v1`** (`direct` mode or explicit `--protocol review_flow_v1`), the total round budget applies across the whole request (configured base `max_rounds` 1–5, default 3). An owner message cannot reset it. At exhaustion, inspect `artelctl requests review-budget --request "$REQ"`; without restarting `arteld`, the owner may grant up to 3 explicit bounded `+1` continuations via `artelctl requests review-continue` (effective per-request ceiling up to 8 rounds) on a newly verified revision or latest incomplete round, or close an externally completed request via `artelctl requests close-external`. A failed gate still prevents normal `close`.
 
 ### Submit, follow and recover a request
 
@@ -646,6 +654,7 @@ requests show --request "$REQUEST"
 requests cards --request "$REQUEST"
 requests cards --request "$REQUEST" --format text
 requests card --request "$REQUEST" --card "$CARD" --format text
+requests card-results --request "$REQUEST" --card "$CARD"
 requests transitions --request "$REQUEST" --card "$CARD" --format text
 requests channel --request "$REQUEST"
 requests decisions --request "$REQUEST"
@@ -674,7 +683,7 @@ requests result --request "$REQUEST" --format text
 
 #### In-stage review flow, intermediate acceptance, and dependencies (`review_flow_v1`)
 
-Every new request created by `arteld` automatically records `"protocol_version": "review_flow_v1"` on the `Request` JSON record (never a client flag or profile option). Pre-v0.3.0 requests with `protocol_version` omitted stay on the legacy protocol without mixing protocols inside a request; requests with any unknown `protocol_version` are rejected fail-closed for writes (`HTTP 409`) and skipped by ACP/review scheduling without blocking neighboring requests.
+New `coordinator`-mode requests default to **`task_result_v1`** (per-task worktrees `artel/task/<card-id>`, required `TaskSpec` on `add-card`, immutable `CardResult` versions, and per-card reviews/checks/deliveries), whereas `direct`-mode requests and explicit `--protocol review_flow_v1` (`protocol_version: "review_flow_v1"`) requests use `review_flow_v1` on a shared request branch. Pre-v0.3.0 requests with `protocol_version` omitted stay on the legacy protocol without mixing protocols inside a request; requests with any unknown `protocol_version` are rejected fail-closed for writes (`HTTP 409`) and skipped by ACP/review scheduling without blocking neighboring requests.
 
 **Transitions, roles, and structured `CardTransition.action` markers:**
 
@@ -693,7 +702,7 @@ In `review_flow_v1`, `artelctl requests move` (`POST /acp/v1/requests/{request}/
 
 **Example on a dependent chain A → B (CLI and matching HTTP payloads):**
 
-Assume card `A` (`$CARD_A`) and dependent card `B` (`$CARD_B`, created with `add-card --title "B" --depends-on "$CARD_A"`) belong to request `$REQUEST` (`protocol_version: "review_flow_v1"`). In the manual walkthrough below, `$COORD_MANUAL`, `$DEV_A_MANUAL`, and `$DEV_B_MANUAL` are owner-issued manual participant credential files created via `artelctl requests credential --request "$REQUEST" --participant coordinator|"$CARD_A"|"$CARD_B" --output <path>` (which have no per-turn claim and stay reusable across steps). In autonomous ACP execution, each turn receives a fresh turn-scoped `--agent-file` with a turn `claim` that expires when the turn ends (for example, before `revmux` executes or between initial submission and rework), so each ACP turn uses its own active credential file and sends `Authorization: Bearer <token>`, `X-Artel-Participant: coordinator|<card-uuid>`, `X-Artel-Claim: <active-turn-claim-uuid>`, and `Idempotency-Key: <uuid>`.
+Assume card `A` (`$CARD_A`) and dependent card `B` (`$CARD_B`, created with `add-card --title "B" --depends-on "$CARD_A"`) belong to request `$REQUEST` created explicitly with `--protocol review_flow_v1` (`protocol_version: "review_flow_v1"`). In the manual walkthrough below, `$COORD_MANUAL`, `$DEV_A_MANUAL`, and `$DEV_B_MANUAL` are owner-issued manual participant credential files created via `artelctl requests credential --request "$REQUEST" --participant coordinator|"$CARD_A"|"$CARD_B" --output <path>` (which have no per-turn claim and stay reusable across steps). In autonomous ACP execution, each turn receives a fresh turn-scoped `--agent-file` with a turn `claim` that expires when the turn ends (for example, before `revmux` executes or between initial submission and rework), so each ACP turn uses its own active credential file and sends `Authorization: Bearer <token>`, `X-Artel-Participant: coordinator|<card-uuid>`, `X-Artel-Claim: <active-turn-claim-uuid>`, and `Idempotency-Key: <uuid>`.
 
 ```sh
 # 1. Developer A starts and submits SHA_A1 (B cannot start until A is accepted).
@@ -1417,8 +1426,8 @@ Run isolated PTY end-to-end acceptance (no live agents or global settings) with 
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/callbacks`, `internal/blockreactions`: validation and transactional
-  SQLite ownership (schema v49; historical tables `tasks`, `observers`, `delivery_bindings`, `delivery_groups_*`, `merge_train_*` remain non-destructively readable without `DROP TABLE` migrations, with migrations v35..v49 covering the strict v34→v35 legacy epic gate, `review_flow_v1`, `flow_*`, `no_handoff`, `acceptance_checks`, `continuations`/worktree cleanup, `plan_approval`, historical `merge_train_*`, `pinned_bases`/`smoke`/`candidate_commits`/`profile_overrides`, `request_tech_ops`/`execution_mode`, `request_numbers`/`closed_at`/`request_block_resolutions`, unified card+request `#N` numbering, `request_event_deliveries`, `request_review_grants`, and `request_review_pauses`/`review_candidate_ready`). Overview, flow metrics, and downstream tasks kanban read projections live in `internal/store/overview.go`, `internal/store/flow_metrics.go`, and `internal/store/kanban.go`. Immediate transactions commit mutation, event and receipt together. CAS protects project/binding/card/notification/reaction versions; no-op does not append events. WAL/FULL and versioned migrations preserve confirmed state across restarts; incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
-- `internal/api` (including owner-only read-only kanban handlers in `internal/api/kanban.go`), `api/openapi.yaml`: authenticated CRUD/snapshot/requests/stats/flow/SSE endpoints (119 validated operations).
+  SQLite ownership (schema v50; historical tables `tasks`, `observers`, `delivery_bindings`, `delivery_groups_*`, `merge_train_*` remain non-destructively readable without `DROP TABLE` migrations, with migrations v35..v50 covering the strict v34→v35 legacy epic gate, `review_flow_v1`, `flow_*`, `no_handoff`, `acceptance_checks`, `continuations`/worktree cleanup, `plan_approval`, historical `merge_train_*`, `pinned_bases`/`smoke`/`candidate_commits`/`profile_overrides`, `request_tech_ops`/`execution_mode`, `request_numbers`/`closed_at`/`request_block_resolutions`, unified card+request `#N` numbering, `request_event_deliveries`, `request_review_grants`, `request_review_pauses`/`review_candidate_ready`, and `task_result_v1` per-task workspaces/results/reviews/checks/deliveries and `projects.workspace_mode`). Overview, flow metrics, and downstream tasks kanban read projections live in `internal/store/overview.go`, `internal/store/flow_metrics.go`, and `internal/store/kanban.go`. Immediate transactions commit mutation, event and receipt together. CAS protects project/binding/card/notification/reaction versions; no-op does not append events. WAL/FULL and versioned migrations preserve confirmed state across restarts; incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
+- `internal/api` (including owner-only read-only kanban handlers in `internal/api/kanban.go`), `api/openapi.yaml`: authenticated CRUD/snapshot/requests/stats/flow/SSE endpoints (134 validated operations).
   Browser Origins, unsafe Hosts, unknown fields and oversized payloads are rejected.
   Pinned kin-openapi tests check all operations. Database identity scopes cursors.
 - `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP, TUI PTY, and deterministic ACP adapters.

@@ -37,7 +37,7 @@ func (b workBoard) act(request, actor, card, action string, in RequestInput) str
 	return v.ID
 }
 func (b workBoard) create() string {
-	return b.act("", "owner", "", "create", RequestInput{ProjectID: b.project, Goal: "isolated local fixture"})
+	return b.act("", "owner", "", "create", RequestInput{ProjectID: b.project, Goal: "isolated local fixture", ProtocolVersion: domain.RequestProtocolReviewFlow})
 }
 func (b workBoard) start(request, actor string) *ACPAssignment {
 	b.Helper()

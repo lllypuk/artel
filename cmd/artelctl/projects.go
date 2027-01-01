@@ -72,6 +72,7 @@ type projectCLIOptions struct {
 	description               string
 	hasDescription            bool
 	reviewMode                string
+	workspaceMode             string
 	hasReviewMode             bool
 	upgradeReviewMode         bool
 	requestID                 string
@@ -104,10 +105,11 @@ type projectCLIOptions struct {
 }
 
 type createProjectRequest struct {
-	Name        string            `json:"name"`
-	RootPath    string            `json:"root_path"`
-	Description *string           `json:"description,omitempty"`
-	ReviewMode  domain.ReviewMode `json:"review_mode"`
+	Name          string            `json:"name"`
+	RootPath      string            `json:"root_path"`
+	Description   *string           `json:"description,omitempty"`
+	ReviewMode    domain.ReviewMode `json:"review_mode"`
+	WorkspaceMode string            `json:"workspace_mode,omitempty"`
 }
 
 type projectListResponse struct {
@@ -250,6 +252,7 @@ func runProjectsRegister(args []string, out, errOut io.Writer) int {
 	fs.StringVar(&opts.root, "root", "", "existing absolute local directory path (required)")
 	fs.StringVar(&opts.description, "description", "", "optional project description (up to 16 KiB UTF-8)")
 	fs.StringVar(&opts.reviewMode, "review-mode", string(domain.ReviewModeCoordinator), "autonomous request review mode (coordinator|revmux)")
+	fs.StringVar(&opts.workspaceMode, "workspace-mode", domain.ProjectWorkspaceModeGit, "project workspace mode (git|none)")
 	fs.StringVar(&opts.requestID, "request-id", "", "idempotency UUID for safe retry")
 	if help, msg := parseProjectsFlags(fs, args, &opts, out); help {
 		return 0
@@ -265,9 +268,10 @@ func runProjectsRegister(args []string, out, errOut io.Writer) int {
 		return projectsFail(errOut, 1, err.Error())
 	}
 	payload := createProjectRequest{
-		Name:       opts.name,
-		RootPath:   opts.root,
-		ReviewMode: domain.ReviewMode(opts.reviewMode),
+		Name:          opts.name,
+		RootPath:      opts.root,
+		ReviewMode:    domain.ReviewMode(opts.reviewMode),
+		WorkspaceMode: opts.workspaceMode,
 	}
 	if opts.hasDescription {
 		desc := opts.description
@@ -305,6 +309,12 @@ func validateProjectRegisterOptions(opts projectCLIOptions) (string, error) {
 	}
 	if !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return "", errors.New("invalid --review-mode (expected coordinator or revmux)")
+	}
+	if !domain.ValidProjectWorkspaceMode(opts.workspaceMode) {
+		return "", errors.New("invalid --workspace-mode (expected git or none)")
+	}
+	if domain.NormalizeProjectWorkspaceMode(opts.workspaceMode) == domain.ProjectWorkspaceModeNone && domain.ReviewMode(opts.reviewMode) == domain.ReviewModeRevmux {
+		return "", errors.New("--review-mode=revmux is not supported with --workspace-mode=none")
 	}
 	return resultKey(opts.requestID)
 }

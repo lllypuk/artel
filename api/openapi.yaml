@@ -32,6 +32,10 @@ paths:
               properties:
                 project_id: {$ref: '#/components/schemas/UUID'}
                 goal: {type: string}
+                protocol_version:
+                  type: string
+                  enum: [review_flow_v1, task_result_v1]
+                  description: Optional workflow protocol version (defaults to task_result_v1 for coordinator requests and review_flow_v1 for direct requests).
                 execution_mode:
                   type: string
                   enum: [coordinator, direct]
@@ -204,7 +208,7 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [revision, verification, summary]
+              required: [verification, summary]
               properties:
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 verification: {type: string}
@@ -710,6 +714,7 @@ paths:
                 title: {type: string}
                 depends_on: {type: array, uniqueItems: true, maxItems: 100, items: {$ref: '#/components/schemas/UUID'}}
                 consultation: {type: boolean}
+                spec: {$ref: '#/components/schemas/TaskSpec'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -743,6 +748,283 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkCard'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/results:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: listCardResults
+      description: List immutable versioned CardResult deliverables for one task card (or direct upstream dependency card) in task_result_v1 with bounded pagination and optional exact version lookup.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+        - {name: version, in: query, schema: {type: integer, format: int64, minimum: 1}}
+      responses:
+        '200':
+          description: Bounded page of immutable card results
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardResultPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/reviews:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: requestCardReview
+      description: Coordinator requests an isolated per-card revmux review round in task_result_v1.
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, verification]
+              properties:
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                verification: {type: string}
+                retry_of: {$ref: '#/components/schemas/UUID'}
+                review_scope: {type: string, enum: [task, chain]}
+      responses:
+        '200':
+          description: Queued per-card revmux review round or exact receipt replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReview'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listCardReviews
+      description: List per-card revmux review rounds for one task card in task_result_v1.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: Page of per-card review rounds
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReviewPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/reviews/continue:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: continueCardReview
+      description: Owner grants an audited +1 extra revmux review round strictly to one task card and queues the review on its new verified candidate revision.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, verification, reason, expected_result_version]
+              properties:
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                verification: {type: string}
+                reason: {type: string}
+                expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+                expected_review_id: {$ref: '#/components/schemas/UUID'}
+                expected_pause_id: {$ref: '#/components/schemas/UUID'}
+                expected_result_version: {type: integer, format: int64, minimum: 1}
+                review_scope: {type: string, enum: [task, chain]}
+                decision_id: {$ref: '#/components/schemas/UUID'}
+                choice: {type: string}
+                responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
+      responses:
+        '200':
+          description: Granted +1 round and queued per-card review
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReviewContinueResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/reviews/pause:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: pauseCardReview
+      description: Owner pauses or enters local_rework mode on an exhausted task card without affecting sibling tasks.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode, expected_review_id, reason]
+              properties:
+                mode: {type: string, enum: [local_rework, paused]}
+                expected_review_id: {$ref: '#/components/schemas/UUID'}
+                reason: {type: string}
+                expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+                expected_pause_id: {$ref: '#/components/schemas/UUID'}
+                decision_id: {$ref: '#/components/schemas/UUID'}
+                choice: {type: string}
+                responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
+      responses:
+        '200':
+          description: Recorded per-card review pause
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReviewPauseResult'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: clearCardReviewPause
+      description: Owner clears an active per-card review pause.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: expected_pause_id, in: query, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+      responses:
+        '200':
+          description: Cleared per-card review pause
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReviewPauseClearResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/reviews/budget:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: getCardReviewBudget
+      description: Read per-card mandatory review budget, grants, pause, and available actions in task_result_v1.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      responses:
+        '200':
+          description: Per-card review budget breakdown
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReviewBudget'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/reviews/{review}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}, {$ref: '#/components/parameters/WorkReviewID'}]
+    get:
+      operationId: getCardReview
+      description: Read one per-card revmux review round in task_result_v1.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      responses:
+        '200':
+          description: Per-card review round detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReview'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/checks:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: getCardChecks
+      description: Read per-card trusted verifier acceptance check runs and outcomes in task_result_v1.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {name: revision, in: query, schema: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}}
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Per-card acceptance check snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardAcceptanceSnapshot'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/checks/run:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: runCardChecks
+      description: Queue trusted verifier acceptance checks strictly for one task card in task_result_v1 (Git cards require exact revision; artifact cards omit revision and run applicable artifact checks against artifact_digest).
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                expected_result_version: {type: integer, format: int64, minimum: 1}
+      responses:
+        '200':
+          description: Queued per-card acceptance check runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/CardAcceptanceRun'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/deliveries:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: listCardDeliveries
+      description: Owner-only paginated list of durable external delivery outcomes for one task card in task_result_v1.
+      security: [{owner: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+      responses:
+        '200':
+          description: Durable per-card delivery page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardDeliveryPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: deliverCardResult
+      description: Owner-only external delivery gate for one task card's accepted Git CardResult in task_result_v1.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeliverCardRequest'}
+      responses:
+        '200':
+          description: Recorded durable per-card delivery outcome
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardDelivery'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/deliveries/{delivery}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    get:
+      operationId: getCardDelivery
+      description: Owner-only inspection of one durable per-card delivery record, its attempts, and recovery guide.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Per-card delivery details and attempts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardDeliveryDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/deliveries/{delivery}/resolve:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    post:
+      operationId: resolveCardDelivery
+      description: Owner-only manual reconciliation of an unknown per-card delivery outcome after external verification.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveRevisionDeliveryRequest'}
+      responses:
+        '200':
+          description: Reconciled per-card delivery record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardDelivery'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/cards/{card}/approve:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
@@ -965,6 +1247,9 @@ paths:
                 expected_version: {$ref: '#/components/schemas/Version'}
                 reason: {type: string}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                evidence: {type: string, maxLength: 8192}
+                artifact_content: {type: string, maxLength: 196608}
+                artifact_media_type: {type: string, maxLength: 128}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -2260,6 +2545,24 @@ paths:
               schema: {$ref: '#/components/schemas/RequestDiffPatch'}
         '413': {$ref: '#/components/responses/TooLarge'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/requests/{request}/cards/{card}/diff:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: getCardDiff
+      summary: Bounded owner-only read-only unified patch for one task card (task scope or dependency chain without sibling branches)
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema: {type: string, enum: [task, local, chain]}
+      responses:
+        '200':
+          description: Sanitized per-card unified patch or structured unavailability notice
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestDiffPatch'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/requests/by-number/{short_id}:
     get:
       operationId: getRequestByNumber
@@ -2884,8 +3187,8 @@ components:
           description: Full Git commit SHA pinned once from the registered project HEAD before worktree creation.
         branch:
           type: string
-          pattern: '^artel/request/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          description: Local Git branch bound to this request and retained after close.
+          pattern: '^artel/(?:request|task)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          description: Local Git branch bound to this request or task card and retained after close.
         path:
           type: string
           minLength: 1
@@ -2908,7 +3211,7 @@ components:
       additionalProperties: false
       required: [revision, verification, author, created_at, cards]
       properties:
-        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
         verification: {type: string}
         summary:
           type: string
@@ -2926,7 +3229,7 @@ components:
             properties:
               card_id: {$ref: '#/components/schemas/UUID'}
               version: {$ref: '#/components/schemas/Version'}
-              revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+              revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
         criteria_version: {type: integer, format: int64, minimum: 1}
         acceptance_checks:
           type: array
@@ -2958,7 +3261,7 @@ components:
         kind: {type: string, enum: [artifact, integration, browser]}
         source: {type: string, enum: [trusted_verifier]}
         profile: {type: string}
-        status: {type: string, enum: [missing, stale_revision, queued, running, passed, failed, unavailable, timed_out, error, interrupted, waived]}
+        status: {type: string, enum: [missing, stale_revision, queued, running, passed, failed, cancelled, unavailable, timed_out, error, interrupted, waived]}
         run_id: {$ref: '#/components/schemas/UUID'}
         waiver_id: {$ref: '#/components/schemas/UUID'}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
@@ -3213,7 +3516,7 @@ components:
           type: string
           minLength: 1
           maxLength: 64
-          description: Request workflow protocol version (omitted for legacy pre-v0.3.0 requests; supported non-empty value is review_flow_v1).
+          description: Request workflow protocol version (omitted for legacy pre-v0.3.0 requests; supported values are review_flow_v1 and task_result_v1).
         execution_mode:
           type: string
           enum: [coordinator, direct]
@@ -3239,6 +3542,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/AcceptanceCheckOutcome'}
         progress: {$ref: '#/components/schemas/RequestProgressSummary'}
+        task_progress: {$ref: '#/components/schemas/RequestTaskProgress'}
         continuation: {$ref: '#/components/schemas/RequestContinuation'}
         workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
@@ -3368,14 +3672,14 @@ components:
       properties:
         card_id: {$ref: '#/components/schemas/UUID'}
         version: {$ref: '#/components/schemas/Version'}
-        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
     WorkCardAcceptance:
       type: object
       additionalProperties: false
       required: [version, revision, author, reason, accepted_at]
       properties:
         version: {$ref: '#/components/schemas/Version'}
-        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
         author: {type: string, enum: [coordinator]}
         reason: {type: string}
         accepted_at: {type: string, format: date-time}
@@ -3392,6 +3696,7 @@ components:
         short_id: {type: integer, format: int64, minimum: 1, readOnly: true}
         request_id: {$ref: '#/components/schemas/UUID'}
         title: {type: string}
+        spec: {$ref: '#/components/schemas/TaskSpec'}
         developer: {$ref: '#/components/schemas/UUID'}
         depends_on: {type: array, uniqueItems: true, maxItems: 100, items: {$ref: '#/components/schemas/UUID'}}
         state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
@@ -3401,6 +3706,9 @@ components:
         acceptance: {$ref: '#/components/schemas/WorkCardAcceptance'}
         revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
         version: {$ref: '#/components/schemas/Version'}
+        workspace: {$ref: '#/components/schemas/WorkWorkspace'}
+        result_state: {$ref: '#/components/schemas/CardResultState'}
+        review_budget: {$ref: '#/components/schemas/CardReviewBudget'}
         dependencies_ready:
           type: boolean
           readOnly: true
@@ -3524,6 +3832,7 @@ components:
         workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
         progress: {$ref: '#/components/schemas/RequestProgressSummary'}
+        task_progress: {$ref: '#/components/schemas/RequestTaskProgress'}
         continuation: {$ref: '#/components/schemas/RequestContinuation'}
     WorkCredential:
       type: object
@@ -3849,7 +4158,7 @@ components:
     WorkRequestCardDoneEvent:
       type: object
       additionalProperties: false
-      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, card_id, card_version, revision]
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, card_id, card_version]
       properties:
         event_id: {$ref: '#/components/schemas/UUID'}
         seq: {type: integer, format: int64, minimum: 1}
@@ -3860,11 +4169,17 @@ components:
         occurred_at: {type: string, format: date-time}
         card_id: {$ref: '#/components/schemas/UUID'}
         card_version: {$ref: '#/components/schemas/Version'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        deliverable_kind: {type: string, enum: [git, artifact]}
+        delivery_target: {type: string, enum: [local, mr]}
+        publication_state: {type: string}
+        artifact_id: {$ref: '#/components/schemas/UUID'}
+        artifact_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
     WorkRequestCompletedEvent:
       type: object
       additionalProperties: false
-      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, revision]
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at]
       properties:
         event_id: {$ref: '#/components/schemas/UUID'}
         seq: {type: integer, format: int64, minimum: 1}
@@ -3899,6 +4214,8 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         block_source: {type: string, enum: [acp]}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
         participant: {type: string, description: 'coordinator or an assigned card UUID'}
         reason_code: {type: string, enum: [review_round_limit_reached], description: 'Optional machine-readable reason when direct-mode review round budget exhaustion blocks before starting a new review round'}
     WorkRequestReviewBlockedEvent:
@@ -3914,6 +4231,8 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         block_source: {type: string, enum: [review]}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
         participant:
           type: string
           pattern: '^(coordinator|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
@@ -3933,6 +4252,8 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         block_source: {type: string, enum: [acceptance_check]}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
         participant:
           type: string
           pattern: '^(coordinator|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
@@ -3981,7 +4302,7 @@ components:
     WorkRequestReviewCandidateReadyEvent:
       type: object
       additionalProperties: false
-      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, revision, card_versions, review_id, consumed_rounds, effective_max_rounds]
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, revision, review_id, consumed_rounds, effective_max_rounds]
       properties:
         event_id: {$ref: '#/components/schemas/UUID'}
         seq: {type: integer, format: int64, minimum: 1}
@@ -3990,11 +4311,52 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         card_versions: {type: array, minItems: 1, items: {type: string}}
         review_id: {$ref: '#/components/schemas/UUID'}
         consumed_rounds: {type: integer, minimum: 1}
         effective_max_rounds: {type: integer, minimum: 1}
+    WorkRequestCardResultAcceptedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, card_id, result_version]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [card_result_accepted]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {$ref: '#/components/schemas/Version'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        deliverable_kind: {type: string, enum: [git, artifact]}
+        delivery_target: {type: string, enum: [local, mr]}
+        publication_state: {type: string}
+        artifact_id: {$ref: '#/components/schemas/UUID'}
+        artifact_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    WorkRequestCardDeliveryUpdatedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, card_id, result_version, publication_state]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [card_delivery_updated]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        deliverable_kind: {type: string, enum: [git, artifact]}
+        delivery_target: {type: string, enum: [local, mr]}
+        publication_state: {type: string}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
     WorkRequestEvent:
       oneOf:
         - {$ref: '#/components/schemas/WorkRequestDecisionRequestedEvent'}
@@ -4009,6 +4371,8 @@ components:
         - {$ref: '#/components/schemas/WorkRequestReviewBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestAcceptanceCheckBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestReviewCandidateReadyEvent'}
+        - {$ref: '#/components/schemas/WorkRequestCardResultAcceptedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestCardDeliveryUpdatedEvent'}
     WorkRequestEventPage:
       type: object
       additionalProperties: false
@@ -4058,6 +4422,8 @@ components:
             - plan_rejected
             - plan_research_blocked
             - review_candidate_ready
+            - card_result_accepted
+            - card_delivery_updated
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
@@ -4065,6 +4431,12 @@ components:
         card_id: {$ref: '#/components/schemas/UUID'}
         card_version: {type: integer, format: int64, minimum: 1}
         card_versions: {type: array, items: {type: string}}
+        result_version: {type: integer, format: int64, minimum: 1}
+        deliverable_kind: {type: string, enum: [git, artifact]}
+        delivery_target: {type: string, enum: [local, mr]}
+        publication_state: {type: string}
+        artifact_id: {$ref: '#/components/schemas/UUID'}
+        artifact_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
         revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
         block_source: {type: string, enum: [acp, review, acceptance_check]}
         participant:
@@ -4519,6 +4891,7 @@ components:
         root_path: {type: string, description: Existing absolute directory; canonical root unique among active projects}
         description: {type: string, description: At most 16 KiB UTF-8}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        workspace_mode: {type: string, enum: [git, none]}
         acceptance_checks:
           type: array
           maxItems: 16
@@ -4549,6 +4922,7 @@ components:
         root_path: {type: string}
         description: {type: string}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        workspace_mode: {type: string, enum: [git, none]}
         acceptance_checks:
           type: array
           maxItems: 16
@@ -4572,6 +4946,7 @@ components:
         name: {type: string, minLength: 1, maxLength: 120}
         root_path: {type: string, minLength: 1}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        workspace_mode: {type: string, enum: [git, none]}
         archived: {type: boolean}
         version: {$ref: '#/components/schemas/Version'}
     ProjectList:
@@ -6286,6 +6661,7 @@ components:
       required: [review_id, round, cycle, total_rounds, state, round_limit_reached, base_revision, head_revision, gate_passed, gating_count, sources_expected, sources_reported, sources_degraded_count, findings_count, findings_truncated, finding_severity_counts, open_questions_count, created_at]
       properties:
         review_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
         round: {type: integer, minimum: 1}
         cycle: {type: integer, minimum: 1}
         total_rounds: {type: integer, minimum: 1}
@@ -6625,8 +7001,10 @@ components:
       required: [request_id, project_id, scope, available, patch, truncated, changed_files]
       properties:
         request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
         project_id: {$ref: '#/components/schemas/UUID'}
-        scope: {type: string, enum: [local, chain]}
+        scope: {type: string, enum: [local, task, chain]}
         base_revision: {type: string}
         head_revision: {type: string}
         range: {type: string}
@@ -6904,6 +7282,8 @@ components:
         request_blocked: {type: boolean}
         request_blocker: {$ref: '#/components/schemas/KanbanBlocker'}
         active_tech_op: {$ref: '#/components/schemas/KanbanTechOpSummary'}
+        card_result_state: {$ref: '#/components/schemas/CardResultState'}
+        request_task_progress: {$ref: '#/components/schemas/RequestTaskProgress'}
         active_review: {$ref: '#/components/schemas/OverviewReview'}
         latest_review: {$ref: '#/components/schemas/OverviewReview'}
         review_budget: {$ref: '#/components/schemas/KanbanReviewBudgetSummary'}
@@ -7060,3 +7440,329 @@ components:
         reset_participants:
           type: array
           items: {type: string}
+    TaskSpec:
+      type: object
+      additionalProperties: false
+      properties:
+        subject: {type: string, maxLength: 1024}
+        expected_result: {type: string, maxLength: 2048}
+        deliverable_kind: {type: string, enum: [git, artifact]}
+        delivery_target: {type: string, enum: [local, mr]}
+        acceptance_criteria: {type: string, maxLength: 4096}
+        verification_method: {type: string, maxLength: 2048}
+    CardResultDependency:
+      type: object
+      additionalProperties: false
+      required: [card_id, result_version, deliverable_kind]
+      properties:
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        deliverable_kind: {type: string, enum: [git, artifact]}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        artifact_id: {$ref: '#/components/schemas/UUID'}
+        artifact_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+    CardResult:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, card_id, result_version, card_version, deliverable_kind, delivery_target, author, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        card_version: {$ref: '#/components/schemas/Version'}
+        deliverable_kind: {type: string, enum: [git, artifact]}
+        delivery_target: {type: string, enum: [local, mr]}
+        base_revision: {type: string}
+        head_revision: {type: string}
+        branch: {type: string}
+        artifact_id: {$ref: '#/components/schemas/UUID'}
+        artifact_media_type: {type: string}
+        artifact_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+        artifact_size_bytes: {type: integer, format: int64, minimum: 0}
+        artifact_content: {type: string}
+        summary: {type: string}
+        evidence: {type: string}
+        dependencies:
+          type: array
+          items: {$ref: '#/components/schemas/CardResultDependency'}
+        author: {type: string}
+        created_at: {type: string, format: date-time}
+    CardResultPage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/CardResult'}
+        next_after: {type: integer, format: int64, minimum: 0}
+    CardResultState:
+      type: object
+      additionalProperties: false
+      required: [card_id, latest_result_version, acceptance_state, delivery_target, publication_state]
+      properties:
+        card_id: {$ref: '#/components/schemas/UUID'}
+        latest_result_version: {type: integer, format: int64, minimum: 0}
+        accepted_result_version: {type: integer, format: int64, minimum: 0}
+        accepted_at: {type: string, format: date-time}
+        accepted_by: {type: string}
+        accepted_reason: {type: string}
+        acceptance_state: {type: string, enum: [none, candidate, accepted, rework_requested, reverify_required]}
+        delivery_target: {type: string, enum: [local, mr]}
+        publication_state: {type: string, enum: [none, pending_publish, awaiting_publish_approval, awaiting_destination, publishing, published, unknown, not_applied]}
+        publication_ref: {type: string}
+        updated_at: {type: string, format: date-time}
+    RequestTaskProgress:
+      type: object
+      additionalProperties: false
+      required: [total, completed, accepted_locally, awaiting_publication, in_progress, blocked, waiting_on_dependencies, remaining]
+      properties:
+        total: {type: integer, minimum: 0}
+        completed: {type: integer, minimum: 0}
+        accepted_locally: {type: integer, minimum: 0}
+        awaiting_publication: {type: integer, minimum: 0}
+        in_progress: {type: integer, minimum: 0}
+        blocked: {type: integer, minimum: 0}
+        waiting_on_dependencies: {type: integer, minimum: 0}
+        remaining: {type: integer, minimum: 0}
+    CardReview:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, card_id, result_version, card_version, round, cycle, scope, revmux_task, revmux_run, profile, state, base_revision, head_revision, verification, requested_by, gate_passed, gating_count, findings, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        card_version: {$ref: '#/components/schemas/Version'}
+        round: {type: integer, minimum: 1}
+        cycle: {type: integer, minimum: 1}
+        scope: {type: string, enum: [task, chain]}
+        revmux_task: {type: string}
+        revmux_run: {type: string}
+        profile: {type: string}
+        state: {type: string, enum: [pending, running, passed, failed, degraded, error, interrupted]}
+        base_revision: {type: string}
+        head_revision: {type: string}
+        verification: {type: string}
+        requested_by: {type: string}
+        retry_of: {$ref: '#/components/schemas/UUID'}
+        max_rounds: {type: integer, minimum: 0}
+        exit_code: {type: integer, nullable: true}
+        gate_passed: {type: boolean}
+        gating_count: {type: integer, minimum: 0}
+        sources: {$ref: '#/components/schemas/WorkRequestReviewSources'}
+        findings: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewFinding'}}
+        open_questions: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewOpenQuestion'}}
+        findings_truncated: {type: boolean}
+        diagnostic: {$ref: '#/components/schemas/WorkRequestReviewDiagnostic'}
+        stop_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+    CardReviewPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/CardReview'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+    CardReviewGrant:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, card_id, grant_no, extra_rounds, target_result_version, target_revision, reason, granted_by, granted_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        grant_no: {type: integer, minimum: 1}
+        extra_rounds: {type: integer, minimum: 1}
+        target_result_version: {type: integer, format: int64, minimum: 1}
+        target_revision: {type: string}
+        expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+        expected_review_id: {$ref: '#/components/schemas/UUID'}
+        reason: {type: string}
+        granted_by: {type: string}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        granted_at: {type: string, format: date-time}
+    CardReviewPause:
+      type: object
+      additionalProperties: false
+      required: [pause_id, request_id, card_id, review_id, mode, reason, paused_by, paused_at, updated_at]
+      properties:
+        pause_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        mode: {type: string, enum: [local_rework, paused]}
+        reason: {type: string}
+        paused_by: {type: string}
+        paused_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    CardReviewBudget:
+      type: object
+      additionalProperties: false
+      required: [request_id, card_id, review_required, base_max_rounds, owner_granted_rounds, max_owner_grant_rounds, owner_grants_remaining, effective_max_rounds, consumed_rounds, remaining_rounds, card_review_rounds, candidate_review_rounds, verified_passed_rounds, verified_failed_rounds, technical_error_rounds, incomplete_roster_rounds, interrupted_rounds, candidate_review_error_rounds, exhausted, available_actions, grants]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        review_required: {type: boolean}
+        base_max_rounds: {type: integer, minimum: 0}
+        owner_granted_rounds: {type: integer, minimum: 0}
+        max_owner_grant_rounds: {type: integer, minimum: 0}
+        owner_grants_remaining: {type: integer, minimum: 0}
+        effective_max_rounds: {type: integer, minimum: 0}
+        consumed_rounds: {type: integer, minimum: 0}
+        remaining_rounds: {type: integer, minimum: 0}
+        card_review_rounds: {type: integer, minimum: 0}
+        candidate_review_rounds: {type: integer, minimum: 0}
+        active_review_id: {$ref: '#/components/schemas/UUID'}
+        verified_passed_rounds: {type: integer, minimum: 0}
+        verified_failed_rounds: {type: integer, minimum: 0}
+        technical_error_rounds: {type: integer, minimum: 0}
+        incomplete_roster_rounds: {type: integer, minimum: 0}
+        interrupted_rounds: {type: integer, minimum: 0}
+        candidate_review_error_rounds: {type: integer, minimum: 0}
+        latest_round: {type: integer, minimum: 0}
+        latest_review_id: {$ref: '#/components/schemas/UUID'}
+        latest_review_state: {type: string}
+        latest_head_revision: {type: string}
+        latest_stop_reason: {type: string}
+        latest_verified_round: {type: integer, minimum: 0}
+        latest_verified_review_id: {$ref: '#/components/schemas/UUID'}
+        latest_verified_state: {type: string}
+        latest_verified_head_revision: {type: string}
+        latest_verified_gating_count: {type: integer, minimum: 0}
+        candidate_result_version: {type: integer, format: int64, minimum: 0}
+        candidate_revision: {type: string}
+        review_base_revision: {type: string}
+        review_range: {type: string}
+        exhausted: {type: boolean}
+        pause: {$ref: '#/components/schemas/CardReviewPause'}
+        active_turn: {type: boolean}
+        current_review_block_event_id: {$ref: '#/components/schemas/UUID'}
+        available_actions: {type: array, items: {type: string}}
+        available_actions_after_turn: {type: array, items: {type: string}}
+        unavailable_reasons: {type: object, additionalProperties: {type: string}}
+        grants: {type: array, items: {$ref: '#/components/schemas/CardReviewGrant'}}
+    CardReviewContinueResult:
+      type: object
+      additionalProperties: false
+      required: [grant, review, budget]
+      properties:
+        grant: {$ref: '#/components/schemas/CardReviewGrant'}
+        review: {$ref: '#/components/schemas/CardReview'}
+        budget: {$ref: '#/components/schemas/CardReviewBudget'}
+        decision: {$ref: '#/components/schemas/WorkDecision'}
+    CardReviewPauseResult:
+      type: object
+      additionalProperties: false
+      required: [pause, budget]
+      properties:
+        pause: {$ref: '#/components/schemas/CardReviewPause'}
+        budget: {$ref: '#/components/schemas/CardReviewBudget'}
+        decision: {$ref: '#/components/schemas/WorkDecision'}
+    CardReviewPauseClearResult:
+      type: object
+      additionalProperties: false
+      required: [cleared, pause_id, budget]
+      properties:
+        cleared: {type: boolean}
+        pause_id: {$ref: '#/components/schemas/UUID'}
+        budget: {$ref: '#/components/schemas/CardReviewBudget'}
+    CardAcceptanceRun:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, card_id, result_version, project_id, criteria_version, check_id, verifier_profile, state, attempt, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        criteria_version: {type: integer, format: int64, minimum: 1}
+        check_id: {type: string}
+        verifier_profile: {type: string}
+        verifier_config_digest: {type: string}
+        revision: {type: string}
+        artifact_digest: {type: string}
+        state: {type: string, enum: [queued, running, passed, failed, error, timed_out, cancelled, unavailable, interrupted]}
+        attempt: {type: integer, minimum: 1}
+        summary: {type: string}
+        exit_code: {type: integer, nullable: true}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+        superseded_by: {$ref: '#/components/schemas/UUID'}
+        created_at: {type: string, format: date-time}
+    CardAcceptanceSnapshot:
+      type: object
+      additionalProperties: false
+      required: [request_id, card_id, acceptance_status, outcomes, runs]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 0}
+        revision: {type: string}
+        criteria: {$ref: '#/components/schemas/RequestAcceptanceCriteria'}
+        acceptance_status: {type: string}
+        outcomes: {type: array, items: {$ref: '#/components/schemas/AcceptanceCheckOutcome'}}
+        runs: {type: array, items: {$ref: '#/components/schemas/CardAcceptanceRun'}}
+        runs_next_after: {type: integer, format: int64, minimum: 0}
+        truncated: {type: boolean}
+    DeliverCardRequest:
+      type: object
+      additionalProperties: false
+      required: [action, revision]
+      properties:
+        action: {type: string, enum: [publish_branch, create_pull_request, merge_target_branch, release]}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        target_branch: {type: string, maxLength: 256}
+        expected_result_version: {type: integer, format: int64, minimum: 1}
+    CardDelivery:
+      type: object
+      additionalProperties: false
+      required: [seq, id, request_id, card_id, result_version, project_id, action, verified_revision, base_revision, branch, state, version, attempt_count, project_policy_version, request_limit_version, created_at, updated_at, finished_at, resolved_at]
+      properties:
+        seq: {type: integer, format: int64, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        action: {type: string, enum: [publish_branch, create_pull_request, merge_target_branch, release]}
+        target_branch: {type: string}
+        verified_revision: {type: string}
+        base_revision: {type: string}
+        branch: {type: string}
+        state: {type: string, enum: [in_progress, succeeded, unknown, not_applied]}
+        version: {$ref: '#/components/schemas/Version'}
+        attempt_count: {type: integer, minimum: 0}
+        active_attempt_id: {$ref: '#/components/schemas/UUID'}
+        project_policy_version: {type: integer, format: int64, minimum: 0}
+        request_limit_version: {type: integer, format: int64, minimum: 0}
+        external_ref: {type: string}
+        outcome_summary: {type: string}
+        unknown_reason: {type: string}
+        failure_reason: {type: string}
+        resolution: {type: string}
+        resolution_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time, nullable: true}
+        resolved_at: {type: string, format: date-time, nullable: true}
+    CardDeliveryPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/CardDelivery'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+    CardDeliveryDetail:
+      type: object
+      additionalProperties: false
+      required: [delivery, attempts]
+      properties:
+        delivery: {$ref: '#/components/schemas/CardDelivery'}
+        attempts: {type: array, items: {$ref: '#/components/schemas/RevisionDeliveryAttempt'}}
+        recovery: {$ref: '#/components/schemas/RevisionDeliveryRecoveryGuide'}

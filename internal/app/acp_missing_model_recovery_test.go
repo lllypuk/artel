@@ -610,7 +610,7 @@ func createRequestForMissingModelTest(t *testing.T, s *store.Store, projectID, g
 	t.Helper()
 	res, err := s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
-	}, uuid.NewV4().String(), store.RequestInput{ProjectID: projectID, Goal: goal})
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: projectID, Goal: goal, ProtocolVersion: domain.RequestProtocolReviewFlow})
 	if err != nil {
 		t.Fatal(err)
 	}

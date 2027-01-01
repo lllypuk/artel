@@ -32,6 +32,9 @@ func openFlowTestStore(t *testing.T, clock *time.Time) (*Store, domain.Project) 
 
 func mustCreateFlowRequest(t *testing.T, s *Store, in RequestInput) (domain.Request, string, []byte) {
 	t.Helper()
+	if in.ProtocolVersion == "" && in.ExecutionMode != domain.ExecutionModeDirect {
+		in.ProtocolVersion = domain.RequestProtocolReviewFlow
+	}
 	key := uuid.NewV4().String()
 	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, key, in)
 	if err != nil {
@@ -64,6 +67,7 @@ func TestFlowUnitCreationArrivalCommitmentAndReplay(t *testing.T) {
 	in1 := RequestInput{
 		ProjectID:        p.ID,
 		Goal:             "Deliver feature A",
+		ProtocolVersion:  domain.RequestProtocolReviewFlow,
 		DeliveryGoalID:   goalID,
 		FlowTargetBranch: "main",
 		FlowTimezone:     "Asia/Yekaterinburg",

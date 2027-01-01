@@ -532,3 +532,13 @@ func (c *Client) GetRequestReview(ctx context.Context, requestID, reviewID strin
 	err := c.doJSON(ctx, http.MethodGet, "/acp/v1/requests/"+requestID+"/reviews/"+reviewID, "", nil, &out)
 	return out, err
 }
+
+// GetCardReview fetches one per-card review round for task_result_v1 work_blocked details.
+func (c *Client) GetCardReview(ctx context.Context, requestID, cardID, reviewID string) (domain.CardReview, error) {
+	var out domain.CardReview
+	if !isCanonicalUUID(requestID) || !isCanonicalUUID(cardID) || !isCanonicalUUID(reviewID) {
+		return out, validationError{"canonical request, card, and review UUIDs required"}
+	}
+	err := c.doJSON(ctx, http.MethodGet, "/acp/v1/requests/"+requestID+"/cards/"+cardID+"/reviews/"+reviewID, "", nil, &out)
+	return out, err
+}

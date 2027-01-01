@@ -33,29 +33,68 @@ func validateSubmitCandidatePreconditions(t *requestTx, target RequestTarget, ex
 	if err := validateSubmitCandidateCardState(t, card, expectedVersion); err != nil {
 		return domain.RequestCard{}, err
 	}
-	if active, err := t.hasActiveReview(); err != nil {
+	if t.request.UsesTaskResult() {
+		if err := validateSubmitCandidateTaskResultFences(t, target); err != nil {
+			return domain.RequestCard{}, err
+		}
+		return card, nil
+	}
+	if err := validateSubmitCandidateLegacyFences(t, target); err != nil {
 		return domain.RequestCard{}, err
+	}
+	return card, nil
+}
+
+func validateSubmitCandidateTaskResultFences(t *requestTx, target RequestTarget) error {
+	if active, err := hasActiveCardReviewTx(t.ctx, t.tx, target.CardID); err != nil {
+		return err
 	} else if active {
-		return domain.RequestCard{}, domain.Conflict("request review is in progress")
+		return domain.Conflict("card review is in progress")
+	}
+	if activeChk, err := hasActiveCardAcceptanceChecksTx(t.ctx, t.tx, target.CardID); err != nil {
+		return err
+	} else if activeChk {
+		return domain.Conflict("card acceptance checks are in progress")
+	}
+	if activeOp, err := hasActiveTechOpForCardTx(t.ctx, t.tx, target.RequestID, target.CardID); err != nil {
+		return err
+	} else if activeOp {
+		return domain.Conflict("card technical operation is in progress")
+	}
+	cardWS, hasCardWS, wsErr := loadCardWorkspace(t.ctx, t.tx, target.CardID)
+	if wsErr != nil {
+		return wsErr
+	}
+	if !hasCardWS || cardWS.State != RequestWorkspaceReady {
+		return domain.Conflict("card workspace is not ready")
+	}
+	return nil
+}
+
+func validateSubmitCandidateLegacyFences(t *requestTx, target RequestTarget) error {
+	if active, err := t.hasActiveReview(); err != nil {
+		return err
+	} else if active {
+		return domain.Conflict("request review is in progress")
 	}
 	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
-		return domain.RequestCard{}, err
+		return err
 	} else if activeChk {
-		return domain.RequestCard{}, domain.Conflict("request acceptance checks are in progress")
+		return domain.Conflict("request acceptance checks are in progress")
 	}
 	if activeOp, err := hasActiveTechOpTx(t.ctx, t.tx, target.RequestID); err != nil {
-		return domain.RequestCard{}, err
+		return err
 	} else if activeOp {
-		return domain.RequestCard{}, domain.Conflict("request technical operation is in progress")
+		return domain.Conflict("request technical operation is in progress")
 	}
 	ws, hasWS, err := loadRequestWorkspace(t.ctx, t.tx, target.RequestID)
 	if err != nil {
-		return domain.RequestCard{}, err
+		return err
 	}
 	if !hasWS || ws.State != RequestWorkspaceReady {
-		return domain.RequestCard{}, domain.Conflict("request workspace is not ready")
+		return domain.Conflict("request workspace is not ready")
 	}
-	return card, nil
+	return nil
 }
 
 func isReviewFlowSubmissionStage(state string) bool {
@@ -258,6 +297,19 @@ func hasOpenCandidateCommitIntentTx(ctx context.Context, tx *sql.Tx, requestID s
  SELECT 1 FROM candidate_commit_intents
  WHERE request_id=? AND status IN ('submitted','prepared')
 )`, requestID).Scan(&open)
+	return open, err
+}
+
+func hasOpenCandidateCommitIntentForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardID string) (bool, error) {
+	exists, err := hasTable(ctx, tx, "candidate_commit_intents")
+	if err != nil || !exists {
+		return false, err
+	}
+	var open bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM candidate_commit_intents
+ WHERE request_id=? AND card_id=? AND status IN ('submitted','prepared')
+)`, requestID, cardID).Scan(&open)
 	return open, err
 }
 
@@ -492,7 +544,13 @@ func finalizeCardSubmissionForIntentTx(
 		}
 	}
 	if hasDeliveryChecks {
-		activeOp, activeErr := hasActiveTechOpTx(ctx, tx, intent.RequestID)
+		var activeOp bool
+		var activeErr error
+		if req.UsesTaskResult() {
+			activeOp, activeErr = hasActiveTechOpForCardTx(ctx, tx, intent.RequestID, postCard.ID)
+		} else {
+			activeOp, activeErr = hasActiveTechOpTx(ctx, tx, intent.RequestID)
+		}
 		if activeErr != nil {
 			return activeErr
 		}
@@ -507,6 +565,19 @@ func finalizeCardSubmissionForIntentTx(
 	if req.IsDirectMode() {
 		// Direct-mode requests never create or wake a coordinator assignment.
 		return nil
+	}
+	if req.UsesTaskResult() {
+		if pause, pErr := loadActiveCardReviewPauseTx(ctx, tx, postCard.ID); pErr != nil {
+			return pErr
+		} else if pause != nil && pause.Mode == domain.ReviewPauseModeLocalRework {
+			// Under per-card local_rework pause, review_candidate_ready notifies
+			// the owner without waking the coordinator unsolicitedly.
+			return nil
+		}
+		// Under task_result_v1 concurrency, the coordinator may still be running
+		// another turn when this card submits; persist the wake regardless of phase
+		// so the coordinator immediately re-claims once its current turn finishes.
+		return wakeCoordinatorForCardReviewTx(ctx, tx, intent.RequestID)
 	}
 	// Wake coordinator cleanly with a normal wake (not a directed message).
 	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments

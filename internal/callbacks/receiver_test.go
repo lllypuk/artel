@@ -123,8 +123,9 @@ func setupCallbackEnv(t *testing.T) (*store.Store, *httptest.Server, *callbacks.
 		t.Fatal(err)
 	}
 	rRes, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID,
-		Goal:      "SECRET_GOAL_CANARY_4B",
+		ProjectID:       proj.ID,
+		Goal:            "SECRET_GOAL_CANARY_4B",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

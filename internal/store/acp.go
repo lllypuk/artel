@@ -340,10 +340,10 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 		}
 	case domain.RequestDecision:
 		recipient, handoff, completed = t.decisionSchedule(v)
-	case domain.RequestReview:
+	case domain.RequestReview, domain.CardReview:
 		handoff = true
 		completed = true
-	case []domain.AcceptanceCheckRun:
+	case []domain.AcceptanceCheckRun, []domain.CardAcceptanceRun:
 		handoff = true
 		completed = true
 	}
@@ -536,6 +536,10 @@ type handoffState struct {
 	hasUnfinishedPending bool
 	hasDeferredDependent bool
 	reviewFlow           bool
+	taskResult           bool
+	allCardsDone         bool
+	hasActiveCardWork    bool
+	hasOwnerWaitingCard  bool
 	hasDirectedDeveloper bool
 	hasRunnableDeveloper bool
 }
@@ -543,6 +547,15 @@ type handoffState struct {
 func (s handoffState) needsDoneWake() bool {
 	if !s.requestInProgress || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
+	}
+	if s.taskResult {
+		if s.hasBlocked {
+			return false
+		}
+		if s.hasReviewStageCard {
+			return true
+		}
+		return s.hasCards && (s.allCardsDone || s.hasUnfinishedPending) && !s.hasActiveCardWork && !s.hasRunnableDeveloper
 	}
 	// Remember ready review work even behind an assignment block. Only
 	// eligibleACP decides when the wake can run; a directed reply is not
@@ -563,10 +576,26 @@ func (s handoffState) isStalledHandoff() bool {
 	if !s.requestNotDone || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
+	if s.taskResult {
+		if s.hasActiveCardWork {
+			return false
+		}
+		if s.hasUnfinishedPending && !s.hasRunnableDeveloper {
+			return true
+		}
+		if s.hasOwnerWaitingCard {
+			return false
+		}
+		return s.hasDeferredDependent && !s.hasRunnableDeveloper
+	}
 	return (s.hasUnfinishedPending || s.hasDeferredDependent) && !s.hasRunnableDeveloper
 }
 
 func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (handoffState, error) {
+	return inspectHandoffStateExcludingParticipantTx(ctx, tx, requestID, "")
+}
+
+func inspectHandoffStateExcludingParticipantTx(ctx context.Context, tx *sql.Tx, requestID, excludeParticipant string) (handoffState, error) {
 	hasPauseTbl, err := hasTable(ctx, tx, "request_review_pauses")
 	if err != nil {
 		return handoffState{}, err
@@ -580,19 +609,96 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
    AND coalesce((SELECT rv.state FROM request_reviews rv WHERE rv.request_id=?1 ORDER BY rv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
  )`
 	}
+	hasCardRevTbl, err := hasTable(ctx, tx, "card_reviews")
+	if err != nil {
+		return handoffState{}, err
+	}
+	cardReviewStageFilter := "1=1"
+	activeCardWorkExpr := "0"
+	ownerWaitingCardExpr := "0"
+	openDecisionExpr := `EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')='')`
+	if hasCardRevTbl {
+		openDecisionExpr = `EXISTS(
+  SELECT 1 FROM request_decisions d
+  JOIN work_requests r ON r.id=d.request_id
+  WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')=''
+   AND (
+    NOT (` + requestUsesTaskResultSQL + `)
+    OR NOT EXISTS (
+     SELECT 1 FROM card_reviews crv
+     WHERE crv.request_id=?1 AND crv.id=coalesce(json_extract(d.record,'$.review_id'),'')
+    )
+   )
+ )`
+		cardReviewStageFilter = `(
+    NOT (` + requestUsesTaskResultSQL + `)
+    OR (
+     NOT EXISTS (SELECT 1 FROM acp_assignments cb WHERE cb.request_id=c.request_id AND cb.participant=c.id AND cb.phase='blocked')
+     AND NOT EXISTS (SELECT 1 FROM acp_assignments crun WHERE crun.request_id=c.request_id AND crun.participant=c.id AND crun.participant!=?2 AND crun.phase IN ('setup','running'))
+     AND NOT EXISTS (SELECT 1 FROM card_reviews crv WHERE crv.card_id=c.id AND crv.state IN ('pending','running'))
+     AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac WHERE cac.card_id=c.id AND cac.state IN ('queued','running') AND cac.superseded_by='')
+     AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto WHERE cto.request_id=c.request_id AND cto.card_id=c.id AND cto.status IN ('queued','running'))
+     AND NOT EXISTS (
+      SELECT 1 FROM card_review_pauses crp
+      WHERE crp.card_id=c.id
+       AND crp.review_id=(SELECT crv.id FROM card_reviews crv WHERE crv.card_id=c.id ORDER BY crv.round DESC LIMIT 1)
+       AND coalesce((SELECT crv.state FROM card_reviews crv WHERE crv.card_id=c.id ORDER BY crv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+     )
+     AND NOT EXISTS (
+      SELECT 1 FROM request_decisions cd
+      JOIN card_reviews crv ON crv.request_id=c.request_id AND crv.id=coalesce(json_extract(cd.record,'$.review_id'),'')
+      WHERE cd.request_id=c.request_id AND crv.card_id=c.id AND json_extract(cd.record,'$.choice')=''
+     )
+    )
+   )`
+		activeCardWorkExpr = `(
+   EXISTS(SELECT 1 FROM acp_assignments dev_act WHERE dev_act.request_id=?1 AND dev_act.participant!='coordinator' AND dev_act.participant!=?2 AND dev_act.phase IN ('setup','running'))
+   OR EXISTS(SELECT 1 FROM card_reviews crv WHERE crv.request_id=?1 AND crv.state IN ('pending','running'))
+   OR EXISTS(SELECT 1 FROM card_acceptance_runs cac WHERE cac.request_id=?1 AND cac.state IN ('queued','running') AND cac.superseded_by='')
+   OR EXISTS(SELECT 1 FROM request_tech_ops cto WHERE cto.request_id=?1 AND cto.status IN ('queued','running'))
+   OR EXISTS(SELECT 1 FROM candidate_commit_intents cci WHERE cci.request_id=?1 AND cci.status IN ('submitted','prepared'))
+  )`
+		ownerWaitingCardExpr = `(
+   EXISTS(
+    SELECT 1 FROM request_cards cw
+    WHERE cw.request_id=?1 AND coalesce(json_extract(cw.record,'$.state'),'')!='done'
+     AND (
+      coalesce(json_extract(cw.record,'$.state'),'')='pull_request'
+      OR EXISTS(SELECT 1 FROM acp_assignments cb WHERE cb.request_id=?1 AND cb.participant=cw.id AND cb.phase='blocked')
+      OR EXISTS(
+       SELECT 1 FROM card_review_pauses crp
+       WHERE crp.card_id=cw.id
+        AND crp.review_id=(SELECT crv.id FROM card_reviews crv WHERE crv.card_id=cw.id ORDER BY crv.round DESC LIMIT 1)
+        AND coalesce((SELECT crv.state FROM card_reviews crv WHERE crv.card_id=cw.id ORDER BY crv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+      )
+      OR EXISTS(
+       SELECT 1 FROM request_decisions cd
+       JOIN card_reviews crv ON crv.request_id=?1 AND crv.id=coalesce(json_extract(cd.record,'$.review_id'),'')
+       WHERE cd.request_id=?1 AND crv.card_id=cw.id AND json_extract(cd.record,'$.choice')=''
+      )
+     )
+   )
+  )`
+	}
 	var fs handoffState
 	err = tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state') IN ('todo','in_progress')),
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state')='in_progress'),
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesReviewFlowSQL+`),
- EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=?1 AND blocked.phase='blocked'),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesTaskResultSQL+`),
+ (EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesTaskResultSQL+` AND EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=?1 AND blocked.participant='coordinator' AND blocked.phase='blocked'))
+  OR EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND NOT (`+requestUsesTaskResultSQL+`) AND EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=?1 AND blocked.phase='blocked'))),
  (EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=?1 AND rv.state IN ('pending','running'))
   OR EXISTS(SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=?1 AND ac.state IN ('queued','running') AND ac.superseded_by='')
-  OR EXISTS(SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=?1 AND to_act.status IN ('queued','running'))),
+  OR (EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND NOT (`+requestUsesTaskResultSQL+`))
+      AND EXISTS(SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=?1 AND to_act.status IN ('queued','running')))),
  `+pauseExpr+`,
- EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')=''),
+ `+openDecisionExpr+`,
  EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=?1 AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1),
+ NOT EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1 AND coalesce(json_extract(c.record,'$.state'),'')!='done'),
+ `+activeCardWorkExpr+`,
+ `+ownerWaitingCardExpr+`,
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
@@ -602,10 +708,22 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
     OR (
      coalesce(json_extract(c.record,'$.review_status'),'') IN ('`+domain.CardReviewStatusPendingReview+`','`+domain.CardReviewStatusReverifyRequired+`')
      AND `+reviewFlowDependenciesReady+`
+     AND `+cardReviewStageFilter+`
     )
    )
  ),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1 AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
+ EXISTS(
+  SELECT 1 FROM request_cards c
+  JOIN work_requests r ON r.id=c.request_id
+  WHERE c.request_id=?1 AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`
+   AND (
+    NOT (`+requestUsesTaskResultSQL+`)
+    OR NOT EXISTS (
+     SELECT 1 FROM acp_assignments crun
+     WHERE crun.request_id=c.request_id AND crun.participant=c.id AND crun.participant!=?2 AND crun.phase IN ('setup','running')
+    )
+   )
+ ),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
@@ -632,16 +750,20 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
      AND `+developerWorkRunnable+`
     )
    )
- )`, requestID).Scan(
+ )`, requestID, excludeParticipant).Scan(
 		&fs.requestNotDone,
 		&fs.requestInProgress,
 		&fs.reviewFlow,
+		&fs.taskResult,
 		&fs.hasBlocked,
 		&fs.hasActiveReview,
 		&fs.hasReviewPause,
 		&fs.hasOpenDecision,
 		&fs.coordHasWake,
 		&fs.hasCards,
+		&fs.allCardsDone,
+		&fs.hasActiveCardWork,
+		&fs.hasOwnerWaitingCard,
 		&fs.hasReviewStageCard,
 		&fs.hasUnfinishedPending,
 		&fs.hasDeferredDependent,
@@ -704,7 +826,7 @@ func (t *requestTx) restoreDependentWakesTx(acceptedCardID string) error {
 		}
 		allDepsAccepted := true
 		for _, depID := range card.DependsOn {
-			if !cardAcceptanceValid(depID, cards, memo, visiting) {
+			if !cardAcceptanceValidForProtocol(t.request.ProtocolVersion, depID, cards, memo, visiting) {
 				allDepsAccepted = false
 				break
 			}
@@ -767,6 +889,13 @@ func (t *requestTx) reviewFlowCardSchedule(v domain.RequestCard, in RequestInput
  )`, t.RequestID, t.RequestID)
 		return v.ID, true, false, err
 	case domain.CardReviewActionResubmit:
+		if t.request.UsesTaskResult() {
+			if pause, pErr := loadActiveCardReviewPauseTx(t.ctx, t.tx, v.ID); pErr != nil {
+				return "", false, false, pErr
+			} else if pause != nil && pause.Mode == domain.ReviewPauseModeLocalRework {
+				return "", true, true, nil
+			}
+		}
 		return domain.Coordinator, true, true, nil
 	default:
 		if v.State == "review" {
@@ -799,9 +928,11 @@ type ACPAssignment struct {
 	ClaimedAt, PromptStartedAt                                               time.Time
 }
 
-const requestSupportedProtocolSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'') IN ('','` + domain.RequestProtocolReviewFlow + `')`
+const requestSupportedProtocolSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'') IN ('','` + domain.RequestProtocolReviewFlow + `','` + domain.RequestProtocolTaskResult + `')`
 
-const requestUsesReviewFlowSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'')='` + domain.RequestProtocolReviewFlow + `'`
+const requestUsesReviewFlowSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'') IN ('` + domain.RequestProtocolReviewFlow + `','` + domain.RequestProtocolTaskResult + `')`
+
+const requestUsesTaskResultSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'')='` + domain.RequestProtocolTaskResult + `'`
 
 const cardReviewStageSQL = `json_extract(c.record,'$.state') IN ('review','testing','pull_request','release')`
 
@@ -840,16 +971,24 @@ const reviewFlowDependenciesReady = `NOT EXISTS (
  LEFT JOIN request_cards dc ON dc.request_id=c.request_id AND dc.id=dep_nodes.card_id
  WHERE dep_nodes.card_id=c.id
   OR dc.id IS NULL
-  OR coalesce(json_extract(dc.record,'$.state'),'') NOT IN ('review','testing','pull_request','release')
+  OR (
+   NOT (` + requestUsesTaskResultSQL + ` AND coalesce(json_extract(dc.record,'$.state'),'')='done')
+   AND coalesce(json_extract(dc.record,'$.state'),'') NOT IN ('review','testing','pull_request','release')
+  )
   OR coalesce(json_extract(dc.record,'$.review_status'),'')!='` + domain.CardReviewStatusAccepted + `'
   OR json_type(dc.record,'$.acceptance')!='object'
   OR json_type(dc.record,'$.acceptance.version')!='integer'
   OR coalesce(json_extract(dc.record,'$.acceptance.version'),0)<=0
-  OR coalesce(json_extract(dc.record,'$.revision'),'')=''
-  OR coalesce(json_extract(dc.record,'$.acceptance.revision'),'')!=coalesce(json_extract(dc.record,'$.revision'),'')
-  OR length(coalesce(json_extract(dc.record,'$.revision'),'')) NOT IN (40,64)
-  OR lower(coalesce(json_extract(dc.record,'$.revision'),''))!=coalesce(json_extract(dc.record,'$.revision'),'')
-  OR trim(coalesce(json_extract(dc.record,'$.revision'),''),'0123456789abcdef')!=''
+  OR (
+   NOT (` + requestUsesTaskResultSQL + ` AND coalesce(json_extract(dc.record,'$.spec.deliverable_kind'),'')='artifact')
+   AND (
+    coalesce(json_extract(dc.record,'$.revision'),'')=''
+    OR coalesce(json_extract(dc.record,'$.acceptance.revision'),'')!=coalesce(json_extract(dc.record,'$.revision'),'')
+    OR length(coalesce(json_extract(dc.record,'$.revision'),'')) NOT IN (40,64)
+    OR lower(coalesce(json_extract(dc.record,'$.revision'),''))!=coalesce(json_extract(dc.record,'$.revision'),'')
+    OR trim(coalesce(json_extract(dc.record,'$.revision'),''),'0123456789abcdef')!=''
+   )
+  )
   OR (CASE WHEN json_type(dc.record,'$.acceptance.dependencies')='array' THEN json_array_length(dc.record,'$.acceptance.dependencies') ELSE 0 END)
      != (CASE WHEN json_type(dc.record,'$.depends_on')='array' THEN json_array_length(dc.record,'$.depends_on') ELSE 0 END)
   OR EXISTS (
@@ -862,7 +1001,7 @@ const reviewFlowDependenciesReady = `NOT EXISTS (
      FROM json_each(CASE WHEN json_type(dc.record,'$.acceptance.dependencies')='array' THEN json_extract(dc.record,'$.acceptance.dependencies') ELSE '[]' END) pin
      WHERE json_extract(pin.value,'$.card_id')=sub_dep.value
       AND json_extract(pin.value,'$.version')=json_extract(sub_dc.record,'$.acceptance.version')
-      AND json_extract(pin.value,'$.revision')=json_extract(sub_dc.record,'$.acceptance.revision')
+      AND coalesce(json_extract(pin.value,'$.revision'),'')=coalesce(json_extract(sub_dc.record,'$.acceptance.revision'),'')
     )
   )
  UNION ALL
@@ -891,19 +1030,58 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  AND ` + requestSupportedProtocolSQL + `
  AND (coalesce(json_extract(r.record,'$.plan_approval.required'),0)=0 OR coalesce(json_extract(r.record,'$.plan_approval.status'),'')='approved')
  AND NOT ` + legacyFrozenMergeTrainTodoSQL + `
- AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
- AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
- AND NOT EXISTS (
-  SELECT 1 FROM request_review_pauses rp
-  WHERE rp.request_id=r.id AND rp.mode='paused'
-   AND rp.review_id=(SELECT rv.id FROM request_reviews rv WHERE rv.request_id=r.id ORDER BY rv.round DESC LIMIT 1)
-   AND coalesce((SELECT rv.state FROM request_reviews rv WHERE rv.request_id=r.id ORDER BY rv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+ AND (
+  (NOT (` + requestUsesTaskResultSQL + `) AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked'))
+  OR
+  (` + requestUsesTaskResultSQL + ` AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.participant='coordinator' AND blocked.phase='blocked'))
  )
- AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')
- AND NOT EXISTS (SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=r.id AND to_act.status IN ('queued','running'))
+ AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
+ AND (
+  NOT (` + requestUsesTaskResultSQL + `) OR a.participant='coordinator'
+  OR (
+   NOT EXISTS (SELECT 1 FROM card_reviews crv WHERE crv.card_id=a.participant AND crv.state IN ('pending','running'))
+   AND NOT EXISTS (
+    SELECT 1 FROM card_review_pauses crp
+    WHERE crp.card_id=a.participant AND crp.mode='paused'
+     AND crp.review_id=(SELECT crv.id FROM card_reviews crv WHERE crv.card_id=a.participant ORDER BY crv.round DESC LIMIT 1)
+     AND coalesce((SELECT crv.state FROM card_reviews crv WHERE crv.card_id=a.participant ORDER BY crv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+   )
+   AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac WHERE cac.card_id=a.participant AND cac.state IN ('queued','running') AND cac.superseded_by='')
+   AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto WHERE cto.request_id=r.id AND cto.card_id=a.participant AND cto.status IN ('queued','running'))
+   AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents cci WHERE cci.request_id=r.id AND cci.card_id=a.participant AND cci.status IN ('submitted','prepared'))
+   AND NOT EXISTS (
+    SELECT 1 FROM request_decisions cd
+    JOIN card_reviews crv ON crv.request_id=r.id AND crv.id=coalesce(json_extract(cd.record,'$.review_id'),'')
+    WHERE cd.request_id=r.id AND crv.card_id=a.participant AND json_extract(cd.record,'$.choice')=''
+   )
+  )
+ )
+ AND (
+  ` + requestUsesTaskResultSQL + `
+  OR (
+   NOT EXISTS (
+    SELECT 1 FROM request_review_pauses rp
+    WHERE rp.request_id=r.id AND rp.mode='paused'
+     AND rp.review_id=(SELECT rv.id FROM request_reviews rv WHERE rv.request_id=r.id ORDER BY rv.round DESC LIMIT 1)
+     AND coalesce((SELECT rv.state FROM request_reviews rv WHERE rv.request_id=r.id ORDER BY rv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+   )
+   AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')
+   AND NOT EXISTS (SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=r.id AND to_act.status IN ('queued','running'))
+  )
+ )
  AND (a.participant!='coordinator' OR coalesce(json_extract(r.record,'$.execution_mode'),'coordinator')!='direct')
  AND (coalesce(json_extract(r.record,'$.execution_mode'),'coordinator')!='direct' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
- AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
+ AND (a.participant!='coordinator' OR NOT EXISTS (
+  SELECT 1 FROM request_decisions d
+  WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''
+   AND (
+    NOT (` + requestUsesTaskResultSQL + `)
+    OR NOT EXISTS (
+     SELECT 1 FROM card_reviews crv
+     WHERE crv.request_id=r.id AND crv.id=coalesce(json_extract(d.record,'$.review_id'),'')
+    )
+   )
+ ))
  AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
  AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator' OR ` + developerWorkRunnable + `)))`
 
@@ -934,7 +1112,7 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 `+eligibleACP+`
  AND a.phase='idle'
  AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
- AND `+requestNoActiveExecutor+`
+ AND `+acpAssignmentNoActiveExecutor+`
  AND `+projectActiveSlotsCount+` < 1
  ORDER BY q.last_turn,q.served,r.rowid,(a.participant='coordinator') DESC,a.directed DESC,a.rowid LIMIT 1`, project, now.UnixMilli()).
 		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey, &a.ProtocolVersion, &a.SetupMissingModelRetries)
@@ -1342,18 +1520,44 @@ func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 	}
 }
 
-func canCompleteCoordinatorTurnIdleUnderLocalReworkTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
-	paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID)
-	if err != nil || !paused || mode != domain.ReviewPauseModeLocalRework {
-		return false, err
+func handoffHasPendingCoordinatorOrDevWork(fs handoffState) bool {
+	return fs.hasBlocked || fs.hasActiveReview || fs.hasOpenDecision ||
+		fs.hasReviewStageCard || fs.hasUnfinishedPending || fs.hasRunnableDeveloper || fs.hasDirectedDeveloper
+}
+
+func canCompleteTaskResultCoordinatorTurnIdle(fs handoffState) bool {
+	if fs.hasBlocked || fs.hasActiveReview || fs.hasOpenDecision {
+		return false
 	}
+	if fs.coordHasWake {
+		return true
+	}
+	if fs.hasReviewStageCard || fs.hasUnfinishedPending {
+		return false
+	}
+	if fs.allCardsDone && !fs.hasActiveCardWork && !fs.hasRunnableDeveloper {
+		return false
+	}
+	return fs.hasOwnerWaitingCard || fs.hasActiveCardWork || fs.hasRunnableDeveloper
+}
+
+func canCompleteCoordinatorTurnIdleUnderLocalReworkTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
 	fs, err := inspectHandoffStateTx(ctx, tx, requestID)
 	if err != nil {
 		return false, err
 	}
-	if !fs.requestInProgress || !fs.hasCards || fs.hasBlocked || fs.hasActiveReview || fs.hasOpenDecision ||
-		fs.hasReviewStageCard || fs.hasUnfinishedPending || fs.hasDeferredDependent || fs.hasRunnableDeveloper || fs.hasDirectedDeveloper {
+	if !fs.requestInProgress || !fs.hasCards {
 		return false, nil
+	}
+	if fs.taskResult {
+		return canCompleteTaskResultCoordinatorTurnIdle(fs), nil
+	}
+	if handoffHasPendingCoordinatorOrDevWork(fs) {
+		return false, nil
+	}
+	paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID)
+	if err != nil || !paused || mode != domain.ReviewPauseModeLocalRework || fs.hasDeferredDependent {
+		return false, err
 	}
 	var proto string
 	if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", requestID).Scan(&proto); err != nil {
@@ -1401,33 +1605,9 @@ func reconcileACPFinishOutcomeTx(
 		return false, nil
 	}
 	if a.Participant != domain.Coordinator {
-		if row.handedOff != 1 {
-			return false, nil
-		}
-		// A pending consultation cannot start implementation. A message received
-		// during this turn, however, makes this developer runnable once idle.
-		var needsReply, accepted bool
-		err := tx.QueryRowContext(ctx, `SELECT `+cardConsultationPending+`,
- (`+requestUsesReviewFlowSQL+`) AND coalesce(json_extract(c.record,'$.review_status'),'')='accepted'
- FROM request_cards c
- JOIN work_requests r ON r.id=c.request_id
- JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
- WHERE c.request_id=? AND c.id=? AND a.directed=0`,
-			a.RequestID, a.Participant).Scan(&needsReply, &accepted)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		if err != nil || (!needsReply && !accepted) {
-			return false, err
-		}
-		// A directed question can defer the final coordinator wake even
-		// after all cards are accepted. Recheck it after the developer replies.
-		if accepted {
-			fs, err := inspectHandoffStateTx(ctx, tx, a.RequestID)
-			return fs.needsDoneWake(), err
-		}
+		return reconcileDeveloperACPFinishTx(ctx, tx, a, row, setupReason, obs, tr)
 	}
-	fs, err := inspectHandoffStateTx(ctx, tx, a.RequestID)
+	fs, err := inspectHandoffStateExcludingParticipantTx(ctx, tx, a.RequestID, a.Participant)
 	if err != nil {
 		return false, err
 	}
@@ -1440,6 +1620,83 @@ func reconcileACPFinishOutcomeTx(
 		return false, nil
 	}
 	return false, nil
+}
+
+func reconcileDeveloperMessageFinishTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	a *ACPAssignment,
+	needsReply, accepted, awaitingReview bool,
+	setupReason string,
+	obs ACPTurnFinish,
+	tr *acpFinishTransition,
+) (bool, error) {
+	fs, err := inspectHandoffStateExcludingParticipantTx(ctx, tx, a.RequestID, a.Participant)
+	if err != nil {
+		return false, err
+	}
+	// A directed question can defer the final coordinator wake even
+	// after all cards are accepted. Recheck it after the developer replies.
+	if accepted {
+		return fs.needsDoneWake(), nil
+	}
+	// In task_result_v1, coordinator may have consumed a wake while this
+	// developer was running and could not yet review/check or approve the card.
+	if awaitingReview {
+		return fs.taskResult && fs.needsDoneWake() && !fs.coordHasWake, nil
+	}
+	if needsReply && fs.taskResult {
+		if exchanged, exErr := hasCompletedConsultationExchangeTx(ctx, tx, a.RequestID, a.Participant); exErr != nil {
+			return false, exErr
+		} else if exchanged {
+			return !fs.coordHasWake, nil
+		}
+	}
+	if setupReason == "" && fs.isStalledHandoff() {
+		tr.next = "blocked"
+		tr.reason = stalledACPReason(obs)
+		return false, nil
+	}
+	return false, nil
+}
+
+func reconcileDeveloperACPFinishTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	a *ACPAssignment,
+	row acpAssignmentFinishRow,
+	setupReason string,
+	obs ACPTurnFinish,
+	tr *acpFinishTransition,
+) (bool, error) {
+	if row.handedOff == 2 {
+		fs, err := inspectHandoffStateExcludingParticipantTx(ctx, tx, a.RequestID, a.Participant)
+		if err != nil {
+			return false, err
+		}
+		return fs.taskResult && fs.needsDoneWake() && !fs.coordHasWake, nil
+	}
+	if row.handedOff != 1 {
+		return false, nil
+	}
+	// A pending consultation cannot start implementation. A message received
+	// during this turn, however, makes this developer runnable once idle.
+	var needsReply, accepted, awaitingReview bool
+	err := tx.QueryRowContext(ctx, `SELECT `+cardConsultationPending+`,
+ (`+requestUsesReviewFlowSQL+`) AND coalesce(json_extract(c.record,'$.review_status'),'')='accepted',
+ (`+requestUsesTaskResultSQL+`) AND `+cardReviewStageSQL+` AND coalesce(json_extract(c.record,'$.review_status'),'') IN ('`+domain.CardReviewStatusPendingReview+`','`+domain.CardReviewStatusReverifyRequired+`')
+ FROM request_cards c
+ JOIN work_requests r ON r.id=c.request_id
+ JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
+ WHERE c.request_id=? AND c.id=? AND a.directed=0`,
+		a.RequestID, a.Participant).Scan(&needsReply, &accepted, &awaitingReview)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || (!needsReply && !accepted && !awaitingReview) {
+		return false, err
+	}
+	return reconcileDeveloperMessageFinishTx(ctx, tx, a, needsReply, accepted, awaitingReview, setupReason, obs, tr)
 }
 
 func applyACPFinishPostWakeTx(ctx context.Context, tx *sql.Tx, requestID string, wakeCoord bool) error {

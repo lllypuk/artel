@@ -34,6 +34,12 @@ type requestEventPayload struct {
 	CardID             string   `json:"card_id,omitempty"`
 	CardVersion        int64    `json:"card_version,omitempty"`
 	CardVersions       []string `json:"card_versions,omitempty"`
+	ResultVersion      int64    `json:"result_version,omitempty"`
+	DeliverableKind    string   `json:"deliverable_kind,omitempty"`
+	DeliveryTarget     string   `json:"delivery_target,omitempty"`
+	PublicationState   string   `json:"publication_state,omitempty"`
+	ArtifactID         string   `json:"artifact_id,omitempty"`
+	ArtifactDigest     string   `json:"artifact_digest,omitempty"`
 	Revision           string   `json:"revision,omitempty"`
 	BlockSource        string   `json:"block_source,omitempty"`
 	Participant        string   `json:"participant,omitempty"`
@@ -67,9 +73,36 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 		return requestEventPayload{DecisionID: ev.DecisionID}, nil
 	case domain.RequestEventCardDone:
 		return requestEventPayload{
-			CardID:      ev.CardID,
-			CardVersion: ev.CardVersion,
-			Revision:    ev.Revision,
+			CardID:         ev.CardID,
+			CardVersion:    ev.CardVersion,
+			Revision:       ev.Revision,
+			ArtifactID:     ev.ArtifactID,
+			ArtifactDigest: ev.ArtifactDigest,
+		}, nil
+	case domain.RequestEventCardResultAccepted:
+		return requestEventPayload{
+			CardID:           ev.CardID,
+			CardVersion:      ev.CardVersion,
+			ResultVersion:    ev.ResultVersion,
+			DeliverableKind:  ev.DeliverableKind,
+			DeliveryTarget:   ev.DeliveryTarget,
+			PublicationState: ev.PublicationState,
+			Revision:         ev.Revision,
+			ArtifactID:       ev.ArtifactID,
+			ArtifactDigest:   ev.ArtifactDigest,
+		}, nil
+	case domain.RequestEventCardDeliveryUpdated:
+		if !observerUUID(ev.CardID) || ev.ResultVersion < 1 || !domain.ValidCardPublicationState(ev.PublicationState) {
+			return requestEventPayload{}, domain.Invalid("invalid card_delivery_updated event metadata")
+		}
+		if ev.Revision != "" && !validRevision(ev.Revision) {
+			return requestEventPayload{}, domain.Invalid("invalid card_delivery_updated revision")
+		}
+		return requestEventPayload{
+			CardID:           ev.CardID,
+			ResultVersion:    ev.ResultVersion,
+			PublicationState: ev.PublicationState,
+			Revision:         ev.Revision,
 		}, nil
 	case domain.RequestEventRequestCompleted:
 		return requestEventPayload{Revision: ev.Revision}, nil
@@ -95,9 +128,17 @@ func sanitizeReviewCandidateReadyEventPayload(ev domain.RequestEvent) (requestEv
 		ev.ConsumedRounds < 1 || ev.EffectiveMaxRounds < 1 {
 		return requestEventPayload{}, domain.Invalid("invalid review_candidate_ready event metadata")
 	}
+	if ev.CardID != "" && !observerUUID(ev.CardID) {
+		return requestEventPayload{}, domain.Invalid("invalid review_candidate_ready card_id")
+	}
+	if ev.ResultVersion < 0 || (ev.ResultVersion > 0 && ev.CardID == "") {
+		return requestEventPayload{}, domain.Invalid("invalid review_candidate_ready result_version")
+	}
 	cardVersions := make([]string, len(ev.CardVersions))
 	copy(cardVersions, ev.CardVersions)
 	return requestEventPayload{
+		CardID:             ev.CardID,
+		ResultVersion:      ev.ResultVersion,
 		Revision:           ev.Revision,
 		CardVersions:       cardVersions,
 		ReviewID:           ev.ReviewID,
@@ -107,15 +148,23 @@ func sanitizeReviewCandidateReadyEventPayload(ev domain.RequestEvent) (requestEv
 }
 
 func sanitizeWorkBlockedEventPayload(ev domain.RequestEvent) (requestEventPayload, error) {
+	if ev.CardID != "" && !observerUUID(ev.CardID) {
+		return requestEventPayload{}, domain.Invalid("invalid card_id for work_blocked")
+	}
+	if ev.ResultVersion < 0 || (ev.ResultVersion > 0 && ev.CardID == "") {
+		return requestEventPayload{}, domain.Invalid("invalid result_version for work_blocked")
+	}
 	switch ev.BlockSource {
 	case domain.RequestBlockSourceACP:
 		if ev.ReasonCode != "" && ev.ReasonCode != domain.RequestBlockReasonReviewRoundLimit {
 			return requestEventPayload{}, domain.Invalid("invalid reason_code for acp work_blocked")
 		}
 		return requestEventPayload{
-			BlockSource: domain.RequestBlockSourceACP,
-			Participant: ev.Participant,
-			ReasonCode:  ev.ReasonCode,
+			BlockSource:   domain.RequestBlockSourceACP,
+			Participant:   ev.Participant,
+			CardID:        ev.CardID,
+			ResultVersion: ev.ResultVersion,
+			ReasonCode:    ev.ReasonCode,
 		}, nil
 	case domain.RequestBlockSourceReview:
 		if !domain.ValidRequestBlockReviewState(ev.ReviewState) {
@@ -126,10 +175,12 @@ func sanitizeWorkBlockedEventPayload(ev domain.RequestEvent) (requestEventPayloa
 			participant = ev.Participant
 		}
 		return requestEventPayload{
-			BlockSource: domain.RequestBlockSourceReview,
-			Participant: participant,
-			ReviewID:    ev.ReviewID,
-			ReviewState: ev.ReviewState,
+			BlockSource:   domain.RequestBlockSourceReview,
+			Participant:   participant,
+			CardID:        ev.CardID,
+			ResultVersion: ev.ResultVersion,
+			ReviewID:      ev.ReviewID,
+			ReviewState:   ev.ReviewState,
 		}, nil
 	case domain.RequestBlockSourceAcceptanceCheck:
 		if !domain.ValidRequestBlockCheckState(ev.CheckState) {
@@ -140,10 +191,12 @@ func sanitizeWorkBlockedEventPayload(ev domain.RequestEvent) (requestEventPayloa
 			participant = ev.Participant
 		}
 		return requestEventPayload{
-			BlockSource: domain.RequestBlockSourceAcceptanceCheck,
-			Participant: participant,
-			CheckRunID:  ev.CheckRunID,
-			CheckState:  ev.CheckState,
+			BlockSource:   domain.RequestBlockSourceAcceptanceCheck,
+			Participant:   participant,
+			CardID:        ev.CardID,
+			ResultVersion: ev.ResultVersion,
+			CheckRunID:    ev.CheckRunID,
+			CheckState:    ev.CheckState,
 		}, nil
 	default:
 		return requestEventPayload{}, domain.Invalid("invalid block_source for work_blocked")

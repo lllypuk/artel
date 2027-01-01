@@ -396,7 +396,7 @@ func validateFlowConfirmAgainstStateTx(ctx context.Context, tx *sql.Tx, unit dom
 	if !req.HasSupportedProtocol() {
 		return "", domain.Conflict("unsupported request protocol version")
 	}
-	source, minTime, err := resolveConfirmDeliverySource(unit, req, v.revision)
+	source, minTime, err := resolveConfirmDeliverySource(unit, req, v)
 	if err != nil {
 		return "", err
 	}
@@ -425,14 +425,35 @@ func validateFlowConfirmBoundary(unit domain.FlowUnit, v validatedConfirmFlow) e
 	return nil
 }
 
-func resolveConfirmDeliverySource(unit domain.FlowUnit, req domain.Request, revision string) (domain.FlowDeliverySource, *time.Time, error) {
+func matchesTaskResultFlowRevision(cards []domain.VerifiedCard, v validatedConfirmFlow) bool {
+	hasGitCard := false
+	for _, c := range cards {
+		if c.Revision == "" {
+			continue
+		}
+		hasGitCard = true
+		if c.Revision == v.revision {
+			return true
+		}
+	}
+	return !hasGitCard && v.targetRevision != "" && v.revision == v.targetRevision
+}
+
+func resolveConfirmDeliverySource(unit domain.FlowUnit, req domain.Request, v validatedConfirmFlow) (domain.FlowDeliverySource, *time.Time, error) {
 	switch req.State {
 	case "done":
 		if unit.Boundary == domain.FlowBoundaryLocalAcceptance {
 			return "", nil, domain.Conflict("local_acceptance unit is delivered automatically on close")
 		}
-		if req.Result == nil || req.Result.Revision != revision {
+		if req.Result == nil {
 			return "", nil, domain.Conflict("revision must match the accepted request result revision")
+		}
+		if req.Result.Revision != "" {
+			if req.Result.Revision != v.revision {
+				return "", nil, domain.Conflict("revision must match the accepted request result revision")
+			}
+		} else if !req.UsesTaskResult() || !matchesTaskResultFlowRevision(req.Result.Cards, v) {
+			return "", nil, domain.Conflict("revision must match an accepted card result revision")
 		}
 		acceptedAt, err := parseRequiredRFC3339(req.Result.CreatedAt)
 		if err != nil {
@@ -440,7 +461,7 @@ func resolveConfirmDeliverySource(unit domain.FlowUnit, req domain.Request, revi
 		}
 		return domain.FlowDeliverySourceOwnerConfirmDone, &acceptedAt, nil
 	case domain.RequestClosedExternal:
-		if req.ExternalClosure == nil || req.ExternalClosure.Revision != revision {
+		if req.ExternalClosure == nil || req.ExternalClosure.Revision != v.revision {
 			return "", nil, domain.Conflict("revision must match the confirmed external closure revision")
 		}
 		return domain.FlowDeliverySourceOwnerConfirmExternal, nil, nil

@@ -38,7 +38,7 @@ func (r loadedRequest) PlanApprovalPending() bool {
 }
 
 func (r loadedRequest) UsesReviewFlow() bool {
-	return r.ProtocolVersion == domain.RequestProtocolReviewFlow
+	return domain.ProtocolUsesReviewFlow(r.ProtocolVersion)
 }
 
 func (r loadedRequest) HasSupportedProtocol() bool {

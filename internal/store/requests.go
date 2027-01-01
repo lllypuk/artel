@@ -53,8 +53,10 @@ func migrateRequestTransitionDependsOn(ctx context.Context, tx *sql.Tx, version 
 type RequestInput struct {
 	CardVersions           []string                     `json:"card_versions,omitempty"`
 	ProjectID              string                       `json:"project_id,omitempty"`
+	ProtocolVersion        string                       `json:"protocol_version,omitempty"`
 	Goal                   string                       `json:"goal,omitempty"`
 	Title                  string                       `json:"title,omitempty"`
+	Spec                   *domain.TaskSpec             `json:"spec,omitempty"`
 	DependsOn              []string                     `json:"depends_on,omitempty"`
 	Consultation           bool                         `json:"consultation,omitempty"`
 	State                  string                       `json:"state,omitempty"`
@@ -63,11 +65,15 @@ type RequestInput struct {
 	Revision               string                       `json:"revision,omitempty"`
 	Verification           string                       `json:"verification,omitempty"`
 	Summary                string                       `json:"summary,omitempty"`
+	Evidence               string                       `json:"evidence,omitempty"`
+	ArtifactContent        string                       `json:"artifact_content,omitempty"`
+	ArtifactMediaType      string                       `json:"artifact_media_type,omitempty"`
 	RetryOf                string                       `json:"retry_of,omitempty"`
 	ReviewScope            string                       `json:"review_scope,omitempty"`
 	ExpectedBlockEventID   string                       `json:"expected_block_event_id,omitempty"`
 	ExpectedReviewID       string                       `json:"expected_review_id,omitempty"`
 	ExpectedPauseID        string                       `json:"expected_pause_id,omitempty"`
+	ExpectedResultVersion  int64                        `json:"expected_result_version,omitempty"`
 	Mode                   string                       `json:"mode,omitempty"`
 	DecisionID             string                       `json:"decision_id,omitempty"`
 	ReviewID               string                       `json:"review_id,omitempty"`
@@ -220,7 +226,7 @@ func (t *requestTx) authorizeDirectAction() error {
 		if t.Actor != t.CardID && t.Actor != domain.RequestOwner {
 			return requestDenied()
 		}
-	case "card", "transitions":
+	case "card", "transitions", "card-results":
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator && t.Actor != t.CardID {
 			return requestDenied()
 		}
@@ -244,15 +250,15 @@ func (t *requestTx) authorizeAction() error {
 		return t.authorizeDirectAction()
 	}
 	switch t.Action {
-	case "start", "close", "request-review", "add-card", "approve-card", "ask":
+	case "start", "close", "request-review", "card-request-review", "add-card", "approve-card", "ask":
 		if t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
-	case "run-checks":
+	case "run-checks", "card-run-checks":
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
-	case "answer", "credential", "waive-check", "review-continue":
+	case "answer", "credential", "waive-check", "review-continue", "card-review-continue", "card-review-pause", "card-review-pause-clear":
 		if t.Actor != domain.RequestOwner {
 			return requestDenied()
 		}
@@ -260,7 +266,9 @@ func (t *requestTx) authorizeAction() error {
 		if t.Actor != domain.Coordinator && t.Actor != t.CardID {
 			return requestDenied()
 		}
-	case "card", "transitions":
+	case "card-results":
+		return t.authorizeCardResultsRead()
+	case "card", "transitions", "card-reviews", "card-review", "card-review-budget", "card-checks":
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator && t.Actor != t.CardID {
 			return requestDenied()
 		}
@@ -268,6 +276,20 @@ func (t *requestTx) authorizeAction() error {
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
+	}
+	return nil
+}
+
+func (t *requestTx) authorizeCardResultsRead() error {
+	if t.Actor == domain.RequestOwner || t.Actor == domain.Coordinator || t.Actor == t.CardID {
+		return nil
+	}
+	depAllowed, err := t.actorCardDependsOn(t.CardID)
+	if err != nil {
+		return err
+	}
+	if !depAllowed {
+		return requestDenied()
 	}
 	return nil
 }
@@ -314,21 +336,33 @@ func (t *requestTx) write(query string, value any, args ...any) error {
 	case domain.Request:
 		v.ShortID = 0
 		v.DeliveryStage = ""
+		v.TaskProgress = nil
 		value = v
 	case *domain.Request:
 		if v != nil {
 			cp := *v
 			cp.ShortID = 0
 			cp.DeliveryStage = ""
+			cp.TaskProgress = nil
 			value = cp
 		}
 	case domain.RequestCard:
 		v.ShortID = 0
+		v.Workspace = nil
+		v.ResultState = nil
+		v.ReviewBudget = nil
+		v.DependenciesReady = nil
+		v.UnsatisfiedDependencies = nil
 		value = v
 	case *domain.RequestCard:
 		if v != nil {
 			cp := *v
 			cp.ShortID = 0
+			cp.Workspace = nil
+			cp.ResultState = nil
+			cp.ReviewBudget = nil
+			cp.DependenciesReady = nil
+			cp.UnsatisfiedDependencies = nil
 			value = cp
 		}
 	}
@@ -347,6 +381,7 @@ type RequestMutationPlan struct {
 	Action             string
 	ProjectID          string
 	ProjectRoot        string
+	CardID             string
 	HasACPBinding      bool
 	BoundRepoCommonDir string
 	Workspace          RequestWorkspace
@@ -354,6 +389,7 @@ type RequestMutationPlan struct {
 	RequireTip         bool
 	VerifyCandidateTip bool
 	EffectiveRevision  string
+	DepRevisions       []string
 	CloseCards         []domain.VerifiedCard
 }
 
@@ -364,6 +400,8 @@ type RequestCommitGuard struct {
 	RequireReadyWorkspace        bool
 	ExpectedWorkspace            *RequestWorkspace
 	ExpectedMoveRevision         string
+	RequireVerifiedDeps          bool
+	ExpectedDepRevisions         []string
 	ExpectedCloseCards           []domain.VerifiedCard
 	VerifiedCandidateHead        string
 	VerifiedCandidateHeadInvalid bool
@@ -495,7 +533,8 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 			Workspace:         ws,
 			EffectiveRevision: t.request.Result.Revision,
 		}, nil
-	case "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks":
+	case "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks",
+		"card-request-review", "card-review-continue", "card-run-checks":
 		if t.request.PlanApprovalPending() {
 			return RequestMutationPlan{}, domain.Conflict("request plan approval is required before implementation")
 		}
@@ -507,7 +546,8 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 
 func actionNeedsWorkspacePlan(action string) bool {
 	switch action {
-	case "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "follow-up":
+	case "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "follow-up",
+		"card-request-review", "card-review-continue", "card-run-checks":
 		return true
 	default:
 		return false
@@ -523,13 +563,29 @@ func actionRequiresCleanCandidateCommit(action string) bool {
 	}
 }
 
+func (t *requestTx) checkOpenCandidateCommitForAction() error {
+	if !actionRequiresCleanCandidateCommit(t.Action) {
+		return nil
+	}
+	var open bool
+	var err error
+	if t.request.UsesTaskResult() && t.Action == "move" && t.CardID != "" {
+		open, err = hasOpenCandidateCommitIntentForCardTx(t.ctx, t.tx, t.RequestID, t.CardID)
+	} else {
+		open, err = hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID)
+	}
+	if err != nil {
+		return err
+	}
+	if open {
+		return domain.Conflict("request has an open candidate commit submission pending finalization")
+	}
+	return nil
+}
+
 func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
-	if actionRequiresCleanCandidateCommit(t.Action) {
-		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
-			return RequestMutationPlan{}, err
-		} else if open {
-			return RequestMutationPlan{}, domain.Conflict("request has an open candidate commit submission pending finalization")
-		}
+	if err := t.checkOpenCandidateCommitForAction(); err != nil {
+		return RequestMutationPlan{}, err
 	}
 	switch t.Action {
 	case "start":
@@ -540,6 +596,13 @@ func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRo
 			return RequestMutationPlan{}, err
 		} else if waitingDep {
 			return RequestMutationPlan{}, domain.Conflict(legacyFrozenMergeTrainConflictMessage)
+		}
+		wsMode, err := projectWorkspaceModeTx(t.ctx, t.tx, t.request.ProjectID)
+		if err != nil {
+			return RequestMutationPlan{}, err
+		}
+		if wsMode == domain.ProjectWorkspaceModeNone {
+			return RequestMutationPlan{}, nil
 		}
 		return RequestMutationPlan{
 			NeedsWorkspaceOp: true,
@@ -562,6 +625,12 @@ func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRo
 		return t.planReviewPauseClearAction(in, projectRoot, ws, hasWS)
 	case "run-checks":
 		return t.planRunChecksAction(in, projectRoot, ws, hasWS, checksPolicy)
+	case "card-request-review":
+		return t.planCardRequestReviewAction(in, projectRoot, policy)
+	case "card-review-continue":
+		return t.planCardReviewContinueAction(in, projectRoot, policy)
+	case "card-run-checks":
+		return t.planCardRunChecksAction(in, projectRoot, checksPolicy)
 	default:
 		return RequestMutationPlan{}, nil
 	}
@@ -571,17 +640,8 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	if t.request.State != "in_progress" {
 		return RequestMutationPlan{}, domain.Conflict("request must be in progress")
 	}
-	active, err := t.hasActiveReview()
-	if err != nil {
+	if err := t.checkMoveActiveReviewAndChecksTx(); err != nil {
 		return RequestMutationPlan{}, err
-	}
-	if active {
-		return RequestMutationPlan{}, domain.Conflict("request review is in progress")
-	}
-	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
-		return RequestMutationPlan{}, err
-	} else if activeChk {
-		return RequestMutationPlan{}, domain.Conflict("request acceptance checks are in progress")
 	}
 	c, err := t.card(t.CardID)
 	if err != nil {
@@ -589,6 +649,9 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	}
 	if err := t.validateMoveWithPolicy(c, in, policy); err != nil {
 		return RequestMutationPlan{}, err
+	}
+	if t.request.UsesTaskResult() {
+		return t.planTaskResultMoveAction(c, in, projectRoot)
 	}
 	if !moveNeedsWorkspaceVerification(t.request, in) {
 		return RequestMutationPlan{}, nil
@@ -621,9 +684,78 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	return plan, nil
 }
 
+func (t *requestTx) planTaskResultMoveAction(c domain.RequestCard, in RequestInput, projectRoot string) (RequestMutationPlan, error) {
+	if c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
+		return RequestMutationPlan{}, nil
+	}
+	if in.ReviewAction == "" && c.State == "planned" && in.State == "development" {
+		return RequestMutationPlan{
+			NeedsWorkspaceOp: true,
+			Action:           "prepare-card-workspace",
+			ProjectID:        t.request.ProjectID,
+			ProjectRoot:      projectRoot,
+			CardID:           c.ID,
+		}, nil
+	}
+	if !moveNeedsWorkspaceVerification(t.request, in) {
+		return RequestMutationPlan{}, nil
+	}
+	cardWS, hasCardWS, err := loadCardWorkspace(t.ctx, t.tx, c.ID)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if !hasCardWS || cardWS.State != RequestWorkspaceReady {
+		return RequestMutationPlan{}, domain.Conflict("card workspace is not ready")
+	}
+	effective := in.Revision
+	if effective == "" {
+		effective = c.Revision
+	}
+	depRevs, err := loadCardDepAcceptedGitRevsTx(t.ctx, t.tx, t.RequestID, c.DependsOn)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	return RequestMutationPlan{
+		NeedsWorkspaceOp:  true,
+		Action:            "move",
+		ProjectID:         t.request.ProjectID,
+		ProjectRoot:       projectRoot,
+		CardID:            c.ID,
+		Workspace:         cardWS,
+		RequireTip:        moveRequiresTip(t.request, t.Actor, c.State, in),
+		EffectiveRevision: effective,
+		DepRevisions:      depRevs,
+	}, nil
+}
+
+func (t *requestTx) planTaskResultCloseAction(in RequestInput) (RequestMutationPlan, error) {
+	if !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
+		return RequestMutationPlan{}, domain.Invalid("verification and summary required")
+	}
+	if err := t.requireReviewFlowCloseReady(); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	cards, err := t.verifiedCards(in)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if _, err := t.resolveTaskResultCloseRevision(in, cards); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if unresolved, err := t.hasUnresolvedDecisions(); err != nil {
+		return RequestMutationPlan{}, err
+	} else if unresolved {
+		return RequestMutationPlan{}, domain.Conflict("owner decisions must be answered")
+	}
+	return RequestMutationPlan{}, nil
+}
+
 func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
 	if t.request.State != "in_progress" {
 		return RequestMutationPlan{}, domain.Conflict("request must be in progress")
+	}
+	if t.request.UsesTaskResult() {
+		return t.planTaskResultCloseAction(in)
 	}
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
 		return RequestMutationPlan{}, domain.Invalid("exact revision, verification and summary required")
@@ -732,8 +864,41 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	return result, tx.Commit()
 }
 
+func workspacesMatchGuard(ws, exp RequestWorkspace) bool {
+	return ws.CardID == exp.CardID && ws.RequestID == exp.RequestID && ws.ProjectRoot == exp.ProjectRoot &&
+		ws.RepoCommonDir == exp.RepoCommonDir && ws.BaseRevision == exp.BaseRevision &&
+		ws.Branch == exp.Branch && ws.WorktreePath == exp.WorktreePath &&
+		ws.State == exp.State && ws.Identity == exp.Identity
+}
+
 func (t *requestTx) checkWorkspaceGuard(guard *RequestCommitGuard) error {
 	if guard == nil || !guard.RequireReadyWorkspace {
+		return nil
+	}
+	if guard.ExpectedWorkspace != nil && guard.ExpectedWorkspace.IsCardWorkspace() {
+		ws, found, err := loadCardWorkspace(t.ctx, t.tx, guard.ExpectedWorkspace.CardID)
+		if err != nil {
+			return err
+		}
+		if !found || ws.State != RequestWorkspaceReady {
+			return domain.Conflict("card workspace is not ready")
+		}
+		if !workspacesMatchGuard(ws, *guard.ExpectedWorkspace) {
+			return domain.Conflict("card workspace state changed")
+		}
+		if guard.RequireVerifiedDeps {
+			c, cErr := t.card(guard.ExpectedWorkspace.CardID)
+			if cErr != nil {
+				return cErr
+			}
+			liveDeps, dErr := loadCardDepAcceptedGitRevsTx(t.ctx, t.tx, t.RequestID, c.DependsOn)
+			if dErr != nil {
+				return dErr
+			}
+			if !slices.Equal(liveDeps, guard.ExpectedDepRevisions) {
+				return domain.Conflict("card dependency revisions changed during verification")
+			}
+		}
 		return nil
 	}
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
@@ -743,14 +908,8 @@ func (t *requestTx) checkWorkspaceGuard(guard *RequestCommitGuard) error {
 	if !found || ws.State != RequestWorkspaceReady {
 		return domain.Conflict("request workspace is not ready")
 	}
-	if guard.ExpectedWorkspace != nil {
-		exp := *guard.ExpectedWorkspace
-		if ws.RequestID != exp.RequestID || ws.ProjectRoot != exp.ProjectRoot ||
-			ws.RepoCommonDir != exp.RepoCommonDir || ws.BaseRevision != exp.BaseRevision ||
-			ws.Branch != exp.Branch || ws.WorktreePath != exp.WorktreePath ||
-			ws.State != exp.State || ws.Identity != exp.Identity {
-			return domain.Conflict("request workspace state changed")
-		}
+	if guard.ExpectedWorkspace != nil && !workspacesMatchGuard(ws, *guard.ExpectedWorkspace) {
+		return domain.Conflict("request workspace state changed")
 	}
 	return nil
 }
@@ -816,9 +975,27 @@ func (t *requestTx) planCreateAction(in RequestInput) (RequestMutationPlan, erro
 	if err := t.tx.QueryRowContext(t.ctx, "SELECT root_path FROM projects WHERE id=?", in.ProjectID).Scan(&projectRoot); err != nil {
 		return RequestMutationPlan{}, err
 	}
+	wsMode, err := projectWorkspaceModeTx(t.ctx, t.tx, in.ProjectID)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if wsMode == domain.ProjectWorkspaceModeNone {
+		if in.ExpectedHead != "" {
+			return RequestMutationPlan{}, domain.Invalid("expected_head is not supported for non-git projects")
+		}
+		if in.FlowTargetBranch != "" {
+			return RequestMutationPlan{}, domain.Invalid("flow_target_branch is not supported for non-git projects")
+		}
+		return RequestMutationPlan{
+			NeedsWorkspaceOp: false,
+			Action:           "create",
+			ProjectID:        in.ProjectID,
+			ProjectRoot:      projectRoot,
+		}, nil
+	}
 	var boundCommonDir string
 	hasBinding := false
-	err := t.tx.QueryRowContext(t.ctx, "SELECT repo_common_dir FROM project_acp_bindings WHERE project_id=?", in.ProjectID).Scan(&boundCommonDir)
+	err = t.tx.QueryRowContext(t.ctx, "SELECT repo_common_dir FROM project_acp_bindings WHERE project_id=?", in.ProjectID).Scan(&boundCommonDir)
 	if err == nil {
 		hasBinding = true
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -966,8 +1143,64 @@ func (t *requestTx) insertWorkRequestRow(r domain.Request, execMode string) (int
 	return allocateRequestNumberTx(t.ctx, t.tx, r.ID)
 }
 
+func projectWorkspaceModeTx(ctx context.Context, tx *sql.Tx, projectID string) (string, error) {
+	hasMode, err := hasColumn(ctx, tx, "projects", "workspace_mode")
+	if err != nil || !hasMode {
+		return domain.ProjectWorkspaceModeGit, err
+	}
+	var mode string
+	err = tx.QueryRowContext(ctx, "SELECT workspace_mode FROM projects WHERE id=?", projectID).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ProjectWorkspaceModeGit, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return domain.NormalizeProjectWorkspaceMode(mode), nil
+}
+
+func resolveCreateProtocolVersion(requested, execMode, workspaceMode string) (string, error) {
+	protocolVersion := domain.RequestProtocolTaskResult
+	if execMode == domain.ExecutionModeDirect && requested == "" {
+		protocolVersion = domain.RequestProtocolReviewFlow
+	}
+	if requested != "" {
+		if requested != domain.RequestProtocolReviewFlow && requested != domain.RequestProtocolTaskResult {
+			return "", domain.Invalid("protocol_version must be review_flow_v1 or task_result_v1")
+		}
+		protocolVersion = requested
+	}
+	if workspaceMode == domain.ProjectWorkspaceModeNone && protocolVersion != domain.RequestProtocolTaskResult {
+		return "", domain.Invalid("non-git workspace_mode=none projects require task_result_v1 protocol")
+	}
+	if protocolVersion == domain.RequestProtocolTaskResult && execMode == domain.ExecutionModeDirect {
+		return "", domain.Invalid("task_result_v1 requires coordinator execution mode")
+	}
+	return protocolVersion, nil
+}
+
+func (t *requestTx) validateCreateWorkspaceMode(in RequestInput) (string, error) {
+	wsMode, err := projectWorkspaceModeTx(t.ctx, t.tx, in.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	if wsMode == domain.ProjectWorkspaceModeNone {
+		if in.ExpectedHead != "" {
+			return "", domain.Invalid("expected_head is not supported for non-git projects")
+		}
+		if in.FlowTargetBranch != "" {
+			return "", domain.Invalid("flow_target_branch is not supported for non-git projects")
+		}
+	}
+	return wsMode, nil
+}
+
 func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if err := t.validateCreateRequestBasics(in); err != nil {
+		return nil, err
+	}
+	wsMode, err := t.validateCreateWorkspaceMode(in)
+	if err != nil {
 		return nil, err
 	}
 	verifiedBase, err := t.validateCreateBaseGuard(in, guard)
@@ -994,13 +1227,17 @@ func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (a
 	if err != nil {
 		return nil, err
 	}
+	protocolVersion, err := resolveCreateProtocolVersion(in.ProtocolVersion, execMode, wsMode)
+	if err != nil {
+		return nil, err
+	}
 	r := domain.Request{
 		ID:              uuid.NewV4().String(),
 		ProjectID:       in.ProjectID,
 		Goal:            in.Goal,
 		DeliveryGoalID:  in.DeliveryGoalID,
 		FlowUnitID:      flowLink.unitID,
-		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		ProtocolVersion: protocolVersion,
 		State:           "todo",
 		Coordinator:     domain.Coordinator,
 		ReviewRequired:  mode == domain.ReviewModeRevmux,
@@ -1146,33 +1383,74 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	return t.mutateInProgressRequest(in, guard)
 }
 
-func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
+func (t *requestTx) checkMoveActiveReviewAndChecksTx() error {
+	if t.request.UsesTaskResult() {
+		if active, err := hasActiveCardReviewTx(t.ctx, t.tx, t.CardID); err != nil {
+			return err
+		} else if active {
+			return domain.Conflict("card review is in progress")
+		}
+		if activeChk, err := hasActiveCardAcceptanceChecksTx(t.ctx, t.tx, t.CardID); err != nil {
+			return err
+		} else if activeChk {
+			return domain.Conflict("card acceptance checks are in progress")
+		}
+		return nil
+	}
+	if active, err := t.hasActiveReview(); err != nil {
+		return err
+	} else if active {
+		return domain.Conflict("request review is in progress")
+	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return err
+	} else if activeChk {
+		return domain.Conflict("request acceptance checks are in progress")
+	}
+	return nil
+}
+
+func (t *requestTx) checkInProgressMutationFences() error {
 	switch t.Action {
 	case "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "approve-card", "move":
-		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
-			return nil, err
-		} else if open {
-			return nil, domain.Conflict("request has an open candidate commit submission pending finalization")
+	default:
+		return nil
+	}
+	var open, activeOp bool
+	var err error
+	if t.request.UsesTaskResult() && (t.Action == "move" || t.Action == "approve-card") && t.CardID != "" {
+		open, err = hasOpenCandidateCommitIntentForCardTx(t.ctx, t.tx, t.RequestID, t.CardID)
+		if err == nil && !open {
+			activeOp, err = hasActiveTechOpForCardTx(t.ctx, t.tx, t.RequestID, t.CardID)
 		}
-		if activeOp, err := hasActiveTechOpTx(t.ctx, t.tx, t.RequestID); err != nil {
-			return nil, err
-		} else if activeOp {
-			return nil, domain.Conflict("request has an active technical operation in progress")
+	} else {
+		open, err = hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID)
+		if err == nil && !open {
+			activeOp, err = hasActiveTechOpTx(t.ctx, t.tx, t.RequestID)
 		}
+	}
+	if err != nil {
+		return err
+	}
+	if open {
+		return domain.Conflict("request has an open candidate commit submission pending finalization")
+	}
+	if activeOp {
+		return domain.Conflict("request has an active technical operation in progress")
+	}
+	return nil
+}
+
+func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
+	if err := t.checkInProgressMutationFences(); err != nil {
+		return nil, err
 	}
 	switch t.Action {
 	case "close":
 		return t.close(in, guard)
-	case "request-review":
-		return t.requestReview(in, guard)
-	case "review-continue":
-		return t.continueRequestReview(in, guard)
-	case "review-pause":
-		return t.pauseRequestReview(in, guard)
-	case "review-pause-clear":
-		return t.clearReviewPause(in, guard)
-	case "run-checks":
-		return t.runChecks(in, guard)
+	case "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks",
+		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-run-checks":
+		return t.mutateInProgressVerificationAction(in, guard)
 	case "waive-check":
 		return t.waiveAcceptanceCheck(in)
 	case "add-card":
@@ -1185,6 +1463,33 @@ func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommi
 		return t.ask(in)
 	case "answer":
 		return t.answer(in)
+	default:
+		return nil, domain.Invalid("unknown request action")
+	}
+}
+
+func (t *requestTx) mutateInProgressVerificationAction(in RequestInput, guard *RequestCommitGuard) (any, error) {
+	switch t.Action {
+	case "request-review":
+		return t.requestReview(in, guard)
+	case "review-continue":
+		return t.continueRequestReview(in, guard)
+	case "review-pause":
+		return t.pauseRequestReview(in, guard)
+	case "review-pause-clear":
+		return t.clearReviewPause(in, guard)
+	case "run-checks":
+		return t.runChecks(in, guard)
+	case "card-request-review":
+		return t.requestCardReview(in, guard)
+	case "card-review-continue":
+		return t.continueCardReview(in, guard)
+	case "card-review-pause":
+		return t.pauseCardReview(in, guard)
+	case "card-review-pause-clear":
+		return t.clearCardReviewPause(in, guard)
+	case "card-run-checks":
+		return t.runCardChecks(in, guard)
 	default:
 		return nil, domain.Invalid("unknown request action")
 	}
@@ -1251,41 +1556,133 @@ func (t *requestTx) hasUnresolvedDecisions() (bool, error) {
 	return unresolved, err
 }
 
-func (t *requestTx) validateClosePreconditions(in RequestInput, guard *RequestCommitGuard) ([]domain.VerifiedCard, RequestWorkspace, bool, *domain.RequestAcceptanceCriteria, []domain.AcceptanceCheckOutcome, error) {
-	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
-		return nil, RequestWorkspace{}, false, nil, nil, domain.Invalid("exact revision, verification and summary required")
+func (t *requestTx) resolveTaskResultCloseRevision(in RequestInput, cards []domain.VerifiedCard) (string, error) {
+	if len(cards) == 1 && cards[0].Revision != "" {
+		if in.Revision == "" {
+			return cards[0].Revision, nil
+		}
+		if !validRevision(in.Revision) || in.Revision != cards[0].Revision {
+			return "", domain.Conflict("finished candidate revision required")
+		}
+		return in.Revision, nil
+	}
+	if in.Revision != "" {
+		return "", domain.Invalid("multi-task or artifact task_result_v1 close must omit revision")
+	}
+	return "", nil
+}
+
+func (t *requestTx) validateTaskResultClosePreconditions(in RequestInput) (string, []domain.VerifiedCard, RequestWorkspace, bool, error) {
+	if !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
+		return "", nil, RequestWorkspace{}, false, domain.Invalid("verification and summary required")
 	}
 	if err := t.requireReviewFlowCloseReady(); err != nil {
-		return nil, RequestWorkspace{}, false, nil, nil, err
+		return "", nil, RequestWorkspace{}, false, err
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
-		return nil, RequestWorkspace{}, false, nil, nil, err
+		return "", nil, RequestWorkspace{}, false, err
 	}
-	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(cards, guard.ExpectedCloseCards) {
-		return nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("request cards changed during revision verification")
+	effectiveRev, err := t.resolveTaskResultCloseRevision(in, cards)
+	if err != nil {
+		return "", nil, RequestWorkspace{}, false, err
 	}
 	if unresolved, err := t.hasUnresolvedDecisions(); err != nil {
-		return nil, RequestWorkspace{}, false, nil, nil, err
+		return "", nil, RequestWorkspace{}, false, err
 	} else if unresolved {
-		return nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("owner decisions must be answered")
+		return "", nil, RequestWorkspace{}, false, domain.Conflict("owner decisions must be answered")
+	}
+	if err := t.verifyTaskResultCloseReviewsTx(cards); err != nil {
+		return "", nil, RequestWorkspace{}, false, err
 	}
 	storeWS, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
-		return nil, RequestWorkspace{}, false, nil, nil, err
+		return "", nil, RequestWorkspace{}, false, err
+	}
+	return effectiveRev, cards, storeWS, hasWS, nil
+}
+
+func (t *requestTx) verifyTaskResultCloseReviewsTx(cards []domain.VerifiedCard) error {
+	required, err := t.effectiveReviewRequired()
+	if err != nil || !required {
+		return err
+	}
+	for _, vc := range cards {
+		c, err := t.card(vc.CardID)
+		if err != nil {
+			return err
+		}
+		if c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
+			continue
+		}
+		st, hasState, err := loadCardResultStateTx(t.ctx, t.tx, c.ID)
+		if err != nil {
+			return err
+		}
+		ver := st.AcceptedResultVersion
+		if !hasState || ver < 1 {
+			ver = st.LatestResultVersion
+		}
+		res, hasRes, err := loadCardResultByVersionTx(t.ctx, t.tx, t.RequestID, c.ID, ver)
+		if err != nil {
+			return err
+		}
+		if !hasRes || res.HeadRevision != vc.Revision {
+			return domain.Conflict("card requires an accepted git result version before closing request")
+		}
+		if err := verifyCardLatestReviewPassedTx(t.ctx, t.tx, c.ID, res, "closing request"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) validateClosePreconditions(in RequestInput, guard *RequestCommitGuard) (string, []domain.VerifiedCard, RequestWorkspace, bool, *domain.RequestAcceptanceCriteria, []domain.AcceptanceCheckOutcome, error) {
+	if t.request.UsesTaskResult() {
+		effectiveRev, cards, storeWS, hasWS, err := t.validateTaskResultClosePreconditions(in)
+		if err != nil {
+			return "", nil, RequestWorkspace{}, false, nil, nil, err
+		}
+		criteria, _, checkOutcomes, err := evaluateTaskResultRequestAcceptanceTx(t.ctx, t.tx, t.request, "")
+		if err != nil {
+			return "", nil, RequestWorkspace{}, false, nil, nil, err
+		}
+		return effectiveRev, cards, storeWS, hasWS, criteria, checkOutcomes, nil
+	}
+	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
+		return "", nil, RequestWorkspace{}, false, nil, nil, domain.Invalid("exact revision, verification and summary required")
+	}
+	if err := t.requireReviewFlowCloseReady(); err != nil {
+		return "", nil, RequestWorkspace{}, false, nil, nil, err
+	}
+	cards, err := t.verifiedCards(in)
+	if err != nil {
+		return "", nil, RequestWorkspace{}, false, nil, nil, err
+	}
+	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(cards, guard.ExpectedCloseCards) {
+		return "", nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("request cards changed during revision verification")
+	}
+	if unresolved, err := t.hasUnresolvedDecisions(); err != nil {
+		return "", nil, RequestWorkspace{}, false, nil, nil, err
+	} else if unresolved {
+		return "", nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("owner decisions must be answered")
+	}
+	storeWS, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return "", nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	if err := t.validateCloseReview(storeWS, hasWS, in.Revision, cards); err != nil {
-		return nil, RequestWorkspace{}, false, nil, nil, err
+		return "", nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	criteria, checkOutcomes, err := t.validateCloseAcceptanceChecks(in.Revision)
 	if err != nil {
-		return nil, RequestWorkspace{}, false, nil, nil, err
+		return "", nil, RequestWorkspace{}, false, nil, nil, err
 	}
-	return cards, storeWS, hasWS, criteria, checkOutcomes, nil
+	return in.Revision, cards, storeWS, hasWS, criteria, checkOutcomes, nil
 }
 
 func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
-	cards, storeWS, hasWS, criteria, checkOutcomes, err := t.validateClosePreconditions(in, guard)
+	effectiveRev, cards, storeWS, hasWS, criteria, checkOutcomes, err := t.validateClosePreconditions(in, guard)
 	if err != nil {
 		return nil, err
 	}
@@ -1297,7 +1694,7 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	t.request.State = "done"
 	t.request.ReviewRequired = required
 	t.request.Workspace = ws
-	res := &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
+	res := &domain.RequestResult{Cards: cards, Revision: effectiveRev, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
 	if criteria != nil {
 		res.CriteriaVersion = criteria.Version
 		res.AcceptanceChecks = checkOutcomes
@@ -1316,7 +1713,7 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 			return nil, err
 		}
 	}
-	if t.request.UsesReviewFlow() {
+	if t.request.UsesReviewFlow() && !t.request.UsesTaskResult() {
 		if err := t.closeReviewFlowCards(cards, in.Summary); err != nil {
 			return nil, err
 		}
@@ -1328,14 +1725,14 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 		RequestID:  t.RequestID,
 		ProjectID:  t.request.ProjectID,
 		OccurredAt: t.now,
-		Revision:   in.Revision,
+		Revision:   effectiveRev,
 	}); err != nil {
 		return nil, err
 	}
-	if err := t.recordCloseSideEffects(eventID, in.Revision); err != nil {
+	if err := t.recordCloseSideEffects(eventID, effectiveRev); err != nil {
 		return nil, err
 	}
-	if err := t.recordFlowLocalClose(in.Revision); err != nil {
+	if err := t.recordFlowLocalClose(effectiveRev); err != nil {
 		return nil, err
 	}
 	shortID, err := lookupRequestNumberTx(t.ctx, t.tx, t.RequestID)
@@ -1343,6 +1740,11 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 		return nil, err
 	}
 	t.request.ShortID = shortID
+	if t.request.UsesTaskResult() {
+		if tp, tpErr := computeRequestTaskProgressTx(t.ctx, t.tx, t.RequestID); tpErr == nil {
+			t.request.TaskProgress = tp
+		}
+	}
 	return t.request, nil
 }
 
@@ -1393,7 +1795,7 @@ func (t *requestTx) verifiedCards(in RequestInput) ([]domain.VerifiedCard, error
 	if !ready {
 		return nil, domain.Conflict("unfinished request cards")
 	}
-	if len(cards) == 1 && cards[0].Revision != in.Revision {
+	if !t.request.UsesTaskResult() && len(cards) == 1 && cards[0].Revision != in.Revision {
 		return nil, domain.Conflict("finished candidate revision required")
 	}
 	if len(cards) > 1 || len(in.CardVersions) > 0 {
@@ -1469,6 +1871,41 @@ func (t *requestTx) validateCardDependencies(cardID string, dependsOn []string) 
 	return nil
 }
 
+func (t *requestTx) resolveAddCardSpec(in RequestInput) (*domain.TaskSpec, error) {
+	if in.Spec != nil && !t.request.UsesTaskResult() {
+		return nil, domain.Invalid("spec is only supported for task_result_v1 requests")
+	}
+	if !t.request.UsesTaskResult() {
+		return nil, nil
+	}
+	wsMode, err := projectWorkspaceModeTx(t.ctx, t.tx, t.request.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	specIn := in.Spec
+	if wsMode == domain.ProjectWorkspaceModeNone && specIn != nil && specIn.DeliverableKind == "" {
+		cp := *specIn
+		cp.DeliverableKind = domain.DeliverableKindArtifact
+		specIn = &cp
+	}
+	if err := specIn.ValidateRequiredForTaskResult(); err != nil {
+		return nil, err
+	}
+	norm := specIn.Normalize()
+	if wsMode == domain.ProjectWorkspaceModeNone {
+		if norm.EffectiveDeliverableKind() != domain.DeliverableKindArtifact {
+			return nil, domain.Invalid("non-git workspace_mode=none project requires deliverable_kind=artifact")
+		}
+		if norm.EffectiveDeliveryTarget() != domain.DeliveryTargetLocal {
+			return nil, domain.Invalid("non-git workspace_mode=none project requires delivery_target=local")
+		}
+	}
+	if norm.Subject == "" {
+		norm.Subject = strings.TrimSpace(in.Title)
+	}
+	return norm, nil
+}
+
 func (t *requestTx) addCard(in RequestInput) (any, error) {
 	active, err := t.hasActiveReview()
 	if err != nil {
@@ -1485,6 +1922,10 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 	if !validResultText(in.Title, 1024, true) {
 		return nil, domain.Invalid("invalid title or dependencies")
 	}
+	spec, err := t.resolveAddCardSpec(in)
+	if err != nil {
+		return nil, err
+	}
 	if err := t.validateCardDependencies("", in.DependsOn); err != nil {
 		return nil, err
 	}
@@ -1498,6 +1939,7 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 		RequestID:    t.RequestID,
 		Developer:    id,
 		Title:        in.Title,
+		Spec:         spec,
 		State:        "planned",
 		Consultation: consultation,
 		Version:      1,
@@ -1516,6 +1958,15 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 			return nil, err
 		}
 	}
+	if t.request.UsesTaskResult() {
+		if err := initCardResultStateTx(t.ctx, t.tx, t.RequestID, id, spec.EffectiveDeliveryTarget(), t.now); err != nil {
+			return nil, err
+		}
+		if st, hasSt, stErr := loadCardResultStateTx(t.ctx, t.tx, id); stErr == nil && hasSt {
+			cp := st
+			c.ResultState = &cp
+		}
+	}
 	if !t.request.IsDirectMode() {
 		shortID, err := allocateCardNumberTx(t.ctx, t.tx, id)
 		if err != nil {
@@ -1527,8 +1978,12 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 }
 
 func (t *requestTx) hasCompletedConsultationExchange(cardID string) (bool, error) {
+	return hasCompletedConsultationExchangeTx(t.ctx, t.tx, t.RequestID, cardID)
+}
+
+func hasCompletedConsultationExchangeTx(ctx context.Context, tx *sql.Tx, requestID, cardID string) (bool, error) {
 	var ok bool
-	err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1
  FROM request_channel q
  JOIN request_channel r ON r.request_id=q.request_id AND r.rowid>q.rowid
@@ -1537,7 +1992,7 @@ func (t *requestTx) hasCompletedConsultationExchange(cardID string) (bool, error
   AND json_extract(q.record,'$.recipient')=?
   AND json_extract(r.record,'$.author')=?
   AND json_extract(r.record,'$.recipient')=?
-)`, t.RequestID, domain.Coordinator, cardID, cardID, domain.Coordinator).Scan(&ok)
+)`, requestID, domain.Coordinator, cardID, cardID, domain.Coordinator).Scan(&ok)
 	return ok, err
 }
 
@@ -1765,17 +2220,8 @@ func (t *requestTx) requireDependenciesDone(dependsOn []string) error {
 }
 
 func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error) {
-	active, err := t.hasActiveReview()
-	if err != nil {
+	if err := t.checkMoveActiveReviewAndChecksTx(); err != nil {
 		return nil, err
-	}
-	if active {
-		return nil, domain.Conflict("request review is in progress")
-	}
-	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
-		return nil, err
-	} else if activeChk {
-		return nil, domain.Conflict("request acceptance checks are in progress")
 	}
 	c, err := t.card(t.CardID)
 	if err != nil {
@@ -1834,6 +2280,18 @@ func (t *requestTx) message(in RequestInput) (any, error) {
 		return nil, err
 	} else if paused && mode == domain.ReviewPauseModePaused {
 		return nil, domain.Conflict("request review is paused; switch to local_rework or clear pause before messaging")
+	}
+	if t.request.UsesTaskResult() {
+		for _, candidateCard := range []string{in.Recipient, t.Actor} {
+			if !observerUUID(candidateCard) {
+				continue
+			}
+			if cardPause, err := loadActiveCardReviewPauseTx(t.ctx, t.tx, candidateCard); err != nil {
+				return nil, err
+			} else if cardPause != nil && cardPause.Mode == domain.ReviewPauseModePaused {
+				return nil, domain.Conflict("card review is paused; switch to local_rework or clear pause before messaging")
+			}
+		}
 	}
 	var responderKind domain.ExternalAssistanceSource
 	if in.ResponderKind != "" {

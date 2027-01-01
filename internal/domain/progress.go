@@ -88,6 +88,7 @@ type RequestProgressInput struct {
 	PendingConsultationCards  int
 	HasCandidateRevision      bool
 	ActiveChecksRunning       bool
+	PerCardChecks             bool
 	VerifierUnavailableReason string
 	ChecksTotal               int
 	CheckOutcomes             []AcceptanceCheckOutcome
@@ -167,6 +168,9 @@ func tallyCheckOutcomes(out *RequestProgressSummary, outcomes []AcceptanceCheckO
 }
 
 func classifyVerificationReadiness(in RequestProgressInput, out RequestProgressSummary, running bool) VerificationReadiness {
+	if in.PerCardChecks {
+		return classifyPerCardVerificationReadiness(in, out, running)
+	}
 	switch {
 	case in.ChecksTotal <= 0:
 		return VerificationNotRequired
@@ -188,6 +192,27 @@ func classifyVerificationReadiness(in RequestProgressInput, out RequestProgressS
 		return VerificationNotReadyForChecks
 	default:
 		return VerificationReadyForChecks
+	}
+}
+
+func classifyPerCardVerificationReadiness(in RequestProgressInput, out RequestProgressSummary, running bool) VerificationReadiness {
+	switch {
+	case in.ChecksTotal <= 0:
+		return VerificationNotRequired
+	case in.State == "done" && in.HasResult:
+		return VerificationChecksSatisfied
+	case running:
+		return VerificationChecksRunning
+	case out.ChecksUnavailable > 0:
+		return VerificationEnvUnavailable
+	case out.ChecksFailed > 0:
+		return VerificationChecksFailed
+	case in.HasCandidateRevision && out.ChecksPassed+out.ChecksWaived == in.ChecksTotal:
+		return VerificationChecksSatisfied
+	case in.VerifierUnavailableReason != "":
+		return VerificationEnvUnavailable
+	default:
+		return VerificationNotReadyForChecks
 	}
 }
 

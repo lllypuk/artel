@@ -8,20 +8,24 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
-// RequestDiffDetail holds read-only unified patch state for ViewRequestDiff.
+// RequestDiffDetail holds read-only unified patch state for ViewRequestDiff
+// (either request-scoped local/chain diff or task_result_v1 per-card task/chain diff).
 type RequestDiffDetail struct {
 	RequestID   string
+	CardID      string
+	CardTitle   string
 	ShortID     int64
 	ProjectName string
-	Scope       string // "local" or "chain"
+	Scope       string // "local"/"chain" (request) or "task"/"chain" (card)
 	Loaded      bool
 	LoadError   string
 	Patch       *domain.RequestDiffPatch
 }
 
-// RequestDiffUpdate carries one completed GET /v1/requests/{id}/diff response.
+// RequestDiffUpdate carries one completed request or card diff response.
 type RequestDiffUpdate struct {
 	RequestID string
+	CardID    string
 	Scope     string
 	Patch     domain.RequestDiffPatch
 	Err       error
@@ -37,6 +41,22 @@ func (c *Client) GetRequestDiff(ctx context.Context, requestID, scope string) (d
 	}
 	var out domain.RequestDiffPatch
 	if err := c.getJSON(ctx, "/v1/requests/"+requestID+"/diff?scope="+scope, &out); err != nil {
+		return domain.RequestDiffPatch{}, err
+	}
+	return out, nil
+}
+
+// GetCardDiff fetches a bounded, escape-safe per-card unified patch via
+// GET /v1/requests/{request}/cards/{card}/diff for task_result_v1 cards.
+func (c *Client) GetCardDiff(ctx context.Context, requestID, cardID, scope string) (domain.RequestDiffPatch, error) {
+	if !isCanonicalUUID(requestID) || !isCanonicalUUID(cardID) {
+		return domain.RequestDiffPatch{}, fmt.Errorf("%w: invalid request or card id", ErrUnavailable)
+	}
+	if scope != "chain" {
+		scope = "task"
+	}
+	var out domain.RequestDiffPatch
+	if err := c.getJSON(ctx, "/v1/requests/"+requestID+"/cards/"+cardID+"/diff?scope="+scope, &out); err != nil {
 		return domain.RequestDiffPatch{}, err
 	}
 	return out, nil
@@ -64,8 +84,33 @@ func (s *State) openRequestDiff(requestID string, shortID int64, projectName str
 	}
 }
 
+func (s *State) openCardDiff(requestID, cardID string, shortID int64, cardTitle, projectName string) Action {
+	if requestID == "" || cardID == "" {
+		return Action{Kind: ActionNone}
+	}
+	d := &RequestDiffDetail{
+		RequestID:   requestID,
+		CardID:      cardID,
+		CardTitle:   cardTitle,
+		ShortID:     shortID,
+		ProjectName: projectName,
+		Scope:       "task",
+	}
+	s.Views = append(s.Views, ViewFrame{
+		Kind:        ViewRequestDiff,
+		RequestDiff: d,
+	})
+	return Action{
+		Kind:      ActionFetchDetail,
+		View:      ViewRequestDiff,
+		RequestID: requestID,
+		CardID:    cardID,
+		DiffScope: d.Scope,
+	}
+}
+
 // ApplyRequestDiff updates matching open ViewRequestDiff frames, ignoring late
-// responses from another request or scope.
+// responses from another request, card, or scope.
 func (s *State) ApplyRequestDiff(upd RequestDiffUpdate) {
 	for i := range s.Views {
 		frame := &s.Views[i]
@@ -73,7 +118,7 @@ func (s *State) ApplyRequestDiff(upd RequestDiffUpdate) {
 			continue
 		}
 		d := frame.RequestDiff
-		if d.RequestID != upd.RequestID || d.Scope != upd.Scope {
+		if d.RequestID != upd.RequestID || d.CardID != upd.CardID || d.Scope != upd.Scope {
 			continue
 		}
 		if upd.Err != nil {
@@ -99,8 +144,12 @@ func (s *State) handleRequestDiffKey(k Key, pageHeight int) Action {
 	}
 	if matchRune(k, "cCсС") && cur.RequestDiff != nil {
 		d := cur.RequestDiff
+		defaultScope := "local"
+		if d.CardID != "" {
+			defaultScope = "task"
+		}
 		if d.Scope == "chain" {
-			d.Scope = "local"
+			d.Scope = defaultScope
 		} else {
 			d.Scope = "chain"
 		}
@@ -112,6 +161,7 @@ func (s *State) handleRequestDiffKey(k Key, pageHeight int) Action {
 			Kind:      ActionFetchDetail,
 			View:      ViewRequestDiff,
 			RequestID: d.RequestID,
+			CardID:    d.CardID,
 			DiffScope: d.Scope,
 		}
 	}
@@ -120,7 +170,28 @@ func (s *State) handleRequestDiffKey(k Key, pageHeight int) Action {
 
 func (r *runner) launchRequestDiffFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
 	reqID := next.action.RequestID
+	cardID := next.action.CardID
 	scope := next.action.DiffScope
+	if cardID != "" {
+		if scope != "chain" {
+			scope = "task"
+		}
+		go func() {
+			patch, err := r.client.GetCardDiff(detCtx, reqID, cardID, scope)
+			upd := &RequestDiffUpdate{
+				RequestID: reqID,
+				CardID:    cardID,
+				Scope:     scope,
+				Patch:     patch,
+				Err:       err,
+			}
+			select {
+			case r.detailCh <- detailResult{seq: seq, requestDiff: upd}:
+			case <-detCtx.Done():
+			}
+		}()
+		return
+	}
 	if scope != "chain" {
 		scope = "local"
 	}
@@ -139,10 +210,20 @@ func (r *runner) launchRequestDiffFetch(detCtx context.Context, seq uint64, next
 	}()
 }
 
-func renderRequestDiffBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
-	d := cur.RequestDiff
-	if d == nil {
-		return []styledLine{{text: "  Нет данных diff.", style: ansiDim}}
+func formatRequestDiffHeader(d *RequestDiffDetail) string {
+	if d.CardID != "" {
+		cardLabel := ShortID(d.CardID)
+		if d.ShortID > 0 {
+			cardLabel = fmt.Sprintf("#%d (%s)", d.ShortID, cardLabel)
+		}
+		scopeLabel := "diff карточки"
+		if d.Scope == "chain" {
+			scopeLabel = "diff цепочки зависимостей"
+		}
+		if d.CardTitle != "" {
+			return fmt.Sprintf(" DIFF КАРТОЧКИ %s %s · %s · Проект: %s", cardLabel, SanitizeInline(d.CardTitle), scopeLabel, SanitizeInline(d.ProjectName))
+		}
+		return fmt.Sprintf(" DIFF КАРТОЧКИ %s · %s · Проект: %s", cardLabel, scopeLabel, SanitizeInline(d.ProjectName))
 	}
 	reqLabel := ShortID(d.RequestID)
 	if d.ShortID > 0 {
@@ -152,8 +233,16 @@ func renderRequestDiffBody(s *State, cur *ViewFrame, width, bodyHeight int) []st
 	if d.Scope == "chain" {
 		scopeLabel = "diff всей цепочки follow-up"
 	}
+	return fmt.Sprintf(" DIFF ЗАДАЧИ %s · %s · Проект: %s", reqLabel, scopeLabel, SanitizeInline(d.ProjectName))
+}
+
+func renderRequestDiffBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
+	d := cur.RequestDiff
+	if d == nil {
+		return []styledLine{{text: "  Нет данных diff.", style: ansiDim}}
+	}
 	lines := []styledLine{
-		{text: fmt.Sprintf(" DIFF ЗАДАЧИ %s · %s · Проект: %s", reqLabel, scopeLabel, SanitizeInline(d.ProjectName)), style: ansiBoldCyn},
+		{text: formatRequestDiffHeader(d), style: ansiBoldCyn},
 	}
 	if d.LoadError != "" {
 		lines = append(lines, styledLine{}, styledLine{text: "  Ошибка загрузки diff: " + d.LoadError, style: ansiBoldRed})
@@ -236,7 +325,11 @@ func wrapDiffPatchLine(s string, maxWidth int) []string {
 func formatRequestDiffFooter(d *RequestDiffDetail, width int) string {
 	toggle := "c цепочка"
 	if d != nil && d.Scope == "chain" {
-		toggle = "c локальный"
+		if d.CardID != "" {
+			toggle = "c карточка"
+		} else {
+			toggle = "c локальный"
+		}
 	}
 	return Truncate(" ↑/↓ прокрутка · PgUp/Dn страница · "+toggle+" · Esc назад · r обновить · q выход", width)
 }

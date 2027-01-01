@@ -23,13 +23,13 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "execution_mode delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head expected_project_version expected_binding_version"},
+	{"POST", "", "create", "project_id goal", "protocol_version execution_mode delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head expected_project_version expected_binding_version"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
 	{"GET", "/{request}/chain", "chain", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
-	{"POST", "/{request}/close", "close", "revision verification summary", "card_versions"},
+	{"POST", "/{request}/close", "close", "verification summary", "revision card_versions"},
 	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of review_scope"},
 	{"POST", "/{request}/reviews/continue", "review-continue", "revision verification reason", "card_versions expected_block_event_id expected_review_id expected_pause_id review_scope decision_id choice responder_kind"},
 	{"POST", "/{request}/reviews/pause", "review-pause", "mode expected_review_id reason", "expected_block_event_id expected_pause_id decision_id choice responder_kind"},
@@ -42,11 +42,21 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/checks/{check}/waive", "waive-check", "criteria_version revision scope reason", ""},
 	{"GET", "/{request}/result", "result", "", ""},
 	{"GET", "/{request}/credentials/{participant}", "credential", "", ""},
-	{"POST", "/{request}/cards", "add-card", "title", "depends_on consultation"},
+	{"POST", "/{request}/cards", "add-card", "title", "depends_on consultation spec"},
 	{"GET", "/{request}/cards", "cards", "", ""},
 	{"GET", "/{request}/cards/{card}", "card", "", ""},
+	{"GET", "/{request}/cards/{card}/results", "card-results", "", ""},
+	{"POST", "/{request}/cards/{card}/reviews", "card-request-review", "revision verification", "retry_of review_scope"},
+	{"POST", "/{request}/cards/{card}/reviews/continue", "card-review-continue", "revision verification reason expected_result_version", "expected_block_event_id expected_review_id expected_pause_id review_scope decision_id choice responder_kind"},
+	{"POST", "/{request}/cards/{card}/reviews/pause", "card-review-pause", "mode expected_review_id reason", "expected_block_event_id expected_pause_id decision_id choice responder_kind"},
+	{"DELETE", "/{request}/cards/{card}/reviews/pause", "card-review-pause-clear", "", ""},
+	{"GET", "/{request}/cards/{card}/reviews/budget", "card-review-budget", "", ""},
+	{"GET", "/{request}/cards/{card}/reviews", "card-reviews", "", ""},
+	{"GET", "/{request}/cards/{card}/reviews/{review}", "card-review", "", ""},
+	{"GET", "/{request}/cards/{card}/checks", "card-checks", "", ""},
+	{"POST", "/{request}/cards/{card}/checks/run", "card-run-checks", "", "revision expected_result_version"},
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
-	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action"},
+	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action evidence artifact_content artifact_media_type"},
 	{"POST", "/{request}/cards/{card}/submit-candidate", "submit-candidate", "expected_version summary", ""},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
 	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
@@ -99,7 +109,8 @@ func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, 
 
 func needsWorkspaceTimeout(action string) bool {
 	switch action {
-	case "create", "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "follow-up":
+	case "create", "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "follow-up",
+		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-run-checks":
 		return true
 	default:
 		return false
@@ -260,24 +271,35 @@ func handleWorkRequestRoute(
 	send(w, result.Status, result.Body)
 }
 
+func validateCreateOnlyFields(w http.ResponseWriter, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if _, present := fields["protocol_version"]; present &&
+		in.ProtocolVersion != domain.RequestProtocolReviewFlow &&
+		in.ProtocolVersion != domain.RequestProtocolTaskResult {
+		publicError(w, domain.Invalid("protocol_version must be review_flow_v1 or task_result_v1"))
+		return false
+	}
+	if _, present := fields["execution_mode"]; present && (in.ExecutionMode == "" || !domain.ValidExecutionMode(in.ExecutionMode)) {
+		publicError(w, domain.Invalid("execution_mode must be coordinator or direct"))
+		return false
+	}
+	if _, present := fields["expected_head"]; present && in.ExpectedHead == "" {
+		publicError(w, domain.Invalid("expected_head must be non-empty when provided"))
+		return false
+	}
+	if _, present := fields["expected_project_version"]; present && in.ExpectedProjectVersion <= 0 {
+		publicError(w, domain.Invalid("expected_project_version must be a positive integer"))
+		return false
+	}
+	if _, present := fields["expected_binding_version"]; present && in.ExpectedBindingVersion <= 0 {
+		publicError(w, domain.Invalid("expected_binding_version must be a positive integer"))
+		return false
+	}
+	return true
+}
+
 func validateCreateOrFollowUpFields(w http.ResponseWriter, action string, fields map[string]json.RawMessage, in *store.RequestInput) bool {
-	if action == "create" {
-		if _, present := fields["execution_mode"]; present && (in.ExecutionMode == "" || !domain.ValidExecutionMode(in.ExecutionMode)) {
-			publicError(w, domain.Invalid("execution_mode must be coordinator or direct"))
-			return false
-		}
-		if _, present := fields["expected_head"]; present && in.ExpectedHead == "" {
-			publicError(w, domain.Invalid("expected_head must be non-empty when provided"))
-			return false
-		}
-		if _, present := fields["expected_project_version"]; present && in.ExpectedProjectVersion <= 0 {
-			publicError(w, domain.Invalid("expected_project_version must be a positive integer"))
-			return false
-		}
-		if _, present := fields["expected_binding_version"]; present && in.ExpectedBindingVersion <= 0 {
-			publicError(w, domain.Invalid("expected_binding_version must be a positive integer"))
-			return false
-		}
+	if action == "create" && !validateCreateOnlyFields(w, fields, in) {
+		return false
 	}
 	if rawChecks, present := fields["acceptance_checks"]; present {
 		if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
@@ -328,7 +350,7 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 
 func actionAcceptsResponderKind(action string) bool {
 	switch action {
-	case "message", "answer", "review-continue", "review-pause":
+	case "message", "answer", "review-continue", "review-pause", "card-review-continue", "card-review-pause":
 		return true
 	default:
 		return false
@@ -345,10 +367,19 @@ func validateWorkRequestActionFields(w http.ResponseWriter, action string, field
 	case "create", "follow-up":
 		return validateCreateOrFollowUpFields(w, action, fields, in)
 	case "request-review":
-		return validateReviewScopeField(w, fields, in)
+		return validateReviewScopeField(w, action, fields, in)
 	case "review-continue":
-		return validateReviewScopeField(w, fields, in) && validateReviewContinueJSONFields(w, fields, in)
-	case "review-pause", "review-pause-clear":
+		return validateReviewScopeField(w, action, fields, in) && validateReviewContinueJSONFields(w, fields, in)
+	case "card-request-review":
+		return validateReviewScopeField(w, action, fields, in)
+	case "card-review-continue":
+		return validateReviewScopeField(w, action, fields, in) && validateReviewContinueJSONFields(w, fields, in)
+	case "card-run-checks":
+		if _, present := fields["expected_result_version"]; present && in.ExpectedResultVersion < 1 {
+			publicError(w, domain.Invalid("expected_result_version must be a positive integer"))
+			return false
+		}
+	case "review-pause", "review-pause-clear", "card-review-pause", "card-review-pause-clear":
 		return validateReviewPauseJSONFields(w, action, fields, in)
 	case "ask":
 		if _, present := fields["review_id"]; present && in.ReviewID == "" {
@@ -359,10 +390,26 @@ func validateWorkRequestActionFields(w http.ResponseWriter, action string, field
 	return true
 }
 
-func validateReviewScopeField(w http.ResponseWriter, fields map[string]json.RawMessage, in *store.RequestInput) bool {
-	if _, present := fields["review_scope"]; present && in.ReviewScope != "request" && in.ReviewScope != "chain" {
-		publicError(w, domain.Invalid("review_scope must be request or chain"))
-		return false
+func validateReviewScopeField(w http.ResponseWriter, action string, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if _, present := fields["review_scope"]; !present {
+		return true
+	}
+	switch action {
+	case "card-request-review", "card-review-continue":
+		if in.ReviewScope != domain.CardReviewScopeTask && in.ReviewScope != domain.CardReviewScopeChain {
+			publicError(w, domain.Invalid("review_scope must be task or chain"))
+			return false
+		}
+	case "request-review":
+		if in.ReviewScope != "request" && in.ReviewScope != "chain" && in.ReviewScope != "integration" {
+			publicError(w, domain.Invalid("review_scope must be request, chain, or integration"))
+			return false
+		}
+	default:
+		if in.ReviewScope != "request" && in.ReviewScope != "chain" {
+			publicError(w, domain.Invalid("review_scope must be request or chain"))
+			return false
+		}
 	}
 	return true
 }
@@ -378,6 +425,10 @@ func validateReviewContinueJSONFields(w http.ResponseWriter, fields map[string]j
 	}
 	if _, present := fields["expected_pause_id"]; present && in.ExpectedPauseID == "" {
 		publicError(w, domain.Invalid("canonical expected_pause_id UUID required"))
+		return false
+	}
+	if _, present := fields["expected_result_version"]; present && in.ExpectedResultVersion < 1 {
+		publicError(w, domain.Invalid("expected_result_version must be a positive integer"))
 		return false
 	}
 	return validateOptionalAtomicDecisionJSONFields(w, fields, in)
@@ -413,7 +464,7 @@ func validateReviewPauseJSONFields(w http.ResponseWriter, action string, fields 
 		publicError(w, domain.Invalid("canonical expected_pause_id UUID required"))
 		return false
 	}
-	if action == "review-pause-clear" {
+	if action == "review-pause-clear" || action == "card-review-pause-clear" {
 		return true
 	}
 	if !domain.ValidReviewPauseMode(in.Mode) {
@@ -552,7 +603,7 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 	if err != nil {
 		return q, domain.Invalid("invalid request query")
 	}
-	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews" || action == "checks"
+	paged := action == "list" || action == "cards" || action == "card-results" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews" || action == "card-reviews" || action == "checks" || action == "card-checks"
 	for name, values := range params {
 		if !paged || len(values) != 1 {
 			return q, domain.Invalid("invalid request query")
@@ -564,6 +615,25 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 	return q, nil
 }
 
+func parsePositivePageInt(value, msg string) (int, error) {
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, domain.Invalid("invalid request page")
+	}
+	if n <= 0 {
+		return 0, domain.Invalid(msg)
+	}
+	return n, nil
+}
+
+func parsePageInt64(value string) (int64, error) {
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, domain.Invalid("invalid request page")
+	}
+	return n, nil
+}
+
 func applyWorkQueryParam(q *store.RequestQuery, action, name, value string) error {
 	var err error
 	switch name {
@@ -573,7 +643,7 @@ func applyWorkQueryParam(q *store.RequestQuery, action, name, value string) erro
 		}
 		q.ProjectID = value
 	case "revision":
-		if action != "checks" {
+		if action != "checks" && action != "card-checks" {
 			return domain.Invalid("revision filter unavailable")
 		}
 		q.Revision = value
@@ -581,29 +651,28 @@ func applyWorkQueryParam(q *store.RequestQuery, action, name, value string) erro
 		if action != "checks" {
 			return domain.Invalid("waivers pagination unavailable")
 		}
-		q.WaiversAfter, err = strconv.ParseInt(value, 10, 64)
+		q.WaiversAfter, err = parsePageInt64(value)
 	case "waivers_limit":
 		if action != "checks" {
 			return domain.Invalid("waivers pagination unavailable")
 		}
-		q.WaiversLimit, err = strconv.Atoi(value)
-		if err == nil && q.WaiversLimit <= 0 {
-			return domain.Invalid("positive page size required")
+		q.WaiversLimit, err = parsePositivePageInt(value, "positive page size required")
+	case "version":
+		if action != "card-results" {
+			return domain.Invalid("version filter unavailable")
+		}
+		q.Version, err = parsePageInt64(value)
+		if err == nil && q.Version < 1 {
+			return domain.Invalid("positive result version required")
 		}
 	case "after":
-		q.After, err = strconv.ParseInt(value, 10, 64)
+		q.After, err = parsePageInt64(value)
 	case "limit":
-		q.Limit, err = strconv.Atoi(value)
-		if err == nil && q.Limit <= 0 {
-			return domain.Invalid("positive page size required")
-		}
+		q.Limit, err = parsePositivePageInt(value, "positive page size required")
 	default:
 		return domain.Invalid("unknown request query")
 	}
-	if err != nil {
-		return domain.Invalid("invalid request page")
-	}
-	return nil
+	return err
 }
 
 func handleGetMutationReceipt(w http.ResponseWriter, r *http.Request, s *store.Store) {

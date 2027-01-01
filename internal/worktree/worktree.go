@@ -322,7 +322,7 @@ func (m Manager) resumeExistingWorktree(ctx context.Context, binding store.Reque
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	ready, err := m.Store.MarkRequestWorkspaceReady(ctx, binding.RequestID, identity)
+	ready, err := m.markWorkspaceReady(ctx, binding, identity)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -360,7 +360,7 @@ func (m Manager) createNewWorktree(ctx context.Context, binding store.RequestWor
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	ready, err := m.Store.MarkRequestWorkspaceReady(ctx, binding.RequestID, identity)
+	ready, err := m.markWorkspaceReady(ctx, binding, identity)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -375,14 +375,14 @@ func (m Manager) Verify(ctx context.Context, binding store.RequestWorkspace) (Ve
 	if binding.State != store.RequestWorkspaceReady {
 		return VerifiedWorkspace{}, ErrWorkspaceNotReady
 	}
-	if !canonicalUUID(binding.RequestID) || binding.Branch != store.RequestWorkspaceBranchPrefix+binding.RequestID || !validAnyCommitSHA(binding.BaseRevision) {
+	if !validWorkspaceBindingIdentity(binding) || !validAnyCommitSHA(binding.BaseRevision) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: invalid workspace binding metadata", ErrInvalidInput)
 	}
 	worktreesRoot, err := worktreesRootPath(m.DataDir)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	if binding.WorktreePath != filepath.Join(worktreesRoot, binding.RequestID) {
+	if binding.WorktreePath != filepath.Join(worktreesRoot, binding.ExpectedWorktreeDirName()) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: binding worktree path mismatch", ErrWorkspaceReplaced)
 	}
 	if err := rejectPathOverlaps(worktreesRoot, binding.WorktreePath, m.DataDir, binding.ProjectRoot, binding.RepoCommonDir, m.ForbiddenRoots); err != nil {
@@ -448,7 +448,7 @@ func (m Manager) ValidateCardRevision(ctx context.Context, binding store.Request
 	if binding.State != store.RequestWorkspaceReady {
 		return ErrWorkspaceNotReady
 	}
-	if !canonicalUUID(binding.RequestID) || binding.Branch != store.RequestWorkspaceBranchPrefix+binding.RequestID {
+	if !validWorkspaceBindingIdentity(binding) {
 		return fmt.Errorf("%w: invalid workspace binding metadata", ErrInvalidInput)
 	}
 	if err := validateProjectRootPath(binding.ProjectRoot); err != nil {

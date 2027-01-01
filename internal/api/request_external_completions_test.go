@@ -49,7 +49,7 @@ func seedBlockedRequestForExternalAPI(t *testing.T, s *store.Store, h http.Handl
 	t.Helper()
 	projectID := eventProject(t, s)
 	createBody := doExternalCompletionAPI(t, h, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+projectID+`","goal":"External completion API contract test"}`,
+		`{"project_id":"`+projectID+`","goal":"External completion API contract test","protocol_version":"review_flow_v1"}`,
 		uuid.NewV4().String(), ownerBearer, "", "", http.StatusOK)
 	if err := json.Unmarshal(createBody, &req); err != nil {
 		t.Fatal(err)

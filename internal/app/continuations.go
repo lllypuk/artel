@@ -160,6 +160,87 @@ func (w *RequestWorkspaces) InspectRequestDiffPatch(
 	return patch, nil
 }
 
+func (w *RequestWorkspaces) resolveCardDiffRevisions(ctx context.Context, data store.CardDiffData, scope string) (baseRev, headRev string, resultVer int64, unavailableReason string) {
+	if data.Card.Spec != nil && data.Card.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
+		return "", "", 0, "artifact_deliverable"
+	}
+	switch {
+	case data.AcceptedResult != nil && data.AcceptedResult.HeadRevision != "":
+		baseRev = data.AcceptedResult.BaseRevision
+		headRev = data.AcceptedResult.HeadRevision
+		resultVer = data.AcceptedResult.ResultVersion
+	case data.LatestResult != nil && data.LatestResult.HeadRevision != "":
+		baseRev = data.LatestResult.BaseRevision
+		headRev = data.LatestResult.HeadRevision
+		resultVer = data.LatestResult.ResultVersion
+	case data.CardWorkspace != nil && data.CardWorkspace.State == store.RequestWorkspaceReady:
+		baseRev = data.CardWorkspace.BaseRevision
+		if verified, vErr := w.currentManager().Verify(ctx, *data.CardWorkspace); vErr == nil && verified.HeadRevision != "" && verified.HeadRevision != baseRev {
+			headRev = verified.HeadRevision
+		}
+	case data.Card.Revision != "":
+		baseRev = data.RequestBaseRevision
+		headRev = data.Card.Revision
+	}
+	if scope == "chain" && data.RequestBaseRevision != "" {
+		baseRev = data.RequestBaseRevision
+	}
+	if baseRev == "" || headRev == "" {
+		return "", "", resultVer, "revisions_unavailable"
+	}
+	return baseRev, headRev, resultVer, ""
+}
+
+// InspectCardDiffPatch returns a bounded, read-only unified patch for a single
+// task card ("task" = card base..head without prerequisites or unrelated
+// siblings, "chain" = request base..head including this task's dependency chain
+// while still excluding unrelated sibling branches).
+func (w *RequestWorkspaces) InspectCardDiffPatch(
+	ctx context.Context,
+	requestID, cardID, scope string,
+) (domain.RequestDiffPatch, error) {
+	if scope == "" || scope == "local" {
+		scope = "task"
+	}
+	if scope != "task" && scope != "chain" {
+		return domain.RequestDiffPatch{}, domain.Invalid("scope must be task or chain")
+	}
+	data, err := w.store.LoadCardDiffData(ctx, requestID, cardID)
+	if err != nil {
+		return domain.RequestDiffPatch{}, err
+	}
+	out := domain.RequestDiffPatch{
+		RequestID: requestID,
+		CardID:    cardID,
+		ProjectID: data.Request.ProjectID,
+		Scope:     scope,
+	}
+	baseRev, headRev, resultVer, reason := w.resolveCardDiffRevisions(ctx, data, scope)
+	if reason != "" {
+		out.UnavailableReason = reason
+		return out, nil
+	}
+	if data.ProjectRoot == "" {
+		out.UnavailableReason = "invalid_repository"
+		return out, nil
+	}
+	unlock, lockErr := w.lockPath(ctx, data.ProjectRoot)
+	if lockErr != nil {
+		return domain.RequestDiffPatch{}, lockErr
+	}
+	defer unlock()
+	patch := w.currentManager().InspectRevisionRangePatch(ctx, data.ProjectRoot, data.RepoCommonDir, baseRev, headRev, 0)
+	patch.RequestID = requestID
+	patch.CardID = cardID
+	patch.ResultVersion = resultVer
+	patch.ProjectID = data.Request.ProjectID
+	patch.Scope = scope
+	if scope == "chain" && data.CardWorkspace != nil && data.RequestBaseRevision != "" && data.CardWorkspace.BaseRevision != data.RequestBaseRevision {
+		patch.Note = "Объединённый diff цепочки зависимостей задачи (без изменений независимых соседних задач)."
+	}
+	return patch, nil
+}
+
 func (w *RequestWorkspaces) enrichOpenChainNodeProgress(ctx context.Context, projectID string, n *domain.RequestChainNode) {
 	hint, ok := w.ResolveVerifiedCandidateHint(ctx, n.RequestID)
 	policy := w.acceptanceCheckPolicyForProject(projectID)

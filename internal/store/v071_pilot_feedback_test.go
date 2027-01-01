@@ -208,7 +208,7 @@ func TestFollowUpChainScopeReviewCoversRootBaseAndSatisfiesClose(t *testing.T) {
 
 	// Root request (parent): base=rootBase -> result=parentRev (done).
 	pReqRes, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "parent A",
+		ProjectID: proj.ID, Goal: "parent A", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

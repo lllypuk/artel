@@ -183,6 +183,7 @@ type BlockReactionStartResult struct {
 // review block without review prose, verification text, channel dialogue, or paths.
 type BlockReactionReviewContext struct {
 	ReviewID              string         `json:"review_id"`
+	CardID                string         `json:"card_id,omitempty"`
 	Round                 int            `json:"round"`
 	Cycle                 int            `json:"cycle"`
 	TotalRounds           int            `json:"total_rounds"`

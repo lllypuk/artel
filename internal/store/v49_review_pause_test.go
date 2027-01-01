@@ -52,7 +52,7 @@ func seedDowngradedV48DBForV49Test(t *testing.T, dbPath, now string) (domain.Pro
 	}
 	proj := mustCreateProject(t, s, "v49-proj")
 	reqRes, err := s.MutateRequest(ctx, RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "Migrate v48 to v49 preserving sequence and deliveries",
+		ProjectID: proj.ID, Goal: "Migrate v48 to v49 preserving sequence and deliveries", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -812,7 +812,7 @@ func setupExhaustedFailedReviewRequest(t *testing.T, s *Store, proj domain.Proje
 	baseSHA := strings.Repeat("0", 40)
 	sha1 := strings.Repeat("1", 40)
 	reqRes, err := s.MutateRequest(ctx, RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
-		ProjectID: projectID, Goal: "Exhausted review pause test",
+		ProjectID: projectID, Goal: "Exhausted review pause test", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -684,3 +684,60 @@ func verifyNonUUIDPreSendGuardAbort(
 		t.Fatalf("PreSendGuard must abort external send before launch; got %d dispatches", guardAdapter.dispatchCount())
 	}
 }
+
+// Observable failure (Revmux 03-final #6): card review callback alerts
+// (including participantless below-limit degraded card reviews) MUST resolve
+// via /cards/{card}/reviews/{review} and emit --card in Commands.ShowReview.
+func TestFetchCallbackDetailsCardReviewAlert(t *testing.T) {
+	cbID := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	rvID := uuid.NewV4().String()
+	sha := strings.Repeat("b", 40)
+	var hitCardEndpoint, hitReqEndpoint bool
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/acp/v1/callbacks/" + cbID:
+			_ = json.NewEncoder(w).Encode(domain.RequestCallbackDetail{
+				Callback: domain.RequestCallback{
+					ID: cbID, RequestID: reqID, Kind: domain.CallbackKindWorkBlocked,
+					SourceID: domain.CardReviewSourceID(cardID, rvID), BlockSource: domain.RequestBlockSourceReview,
+					Participant: "", ReviewID: rvID, ReviewState: string(domain.RequestReviewDegraded),
+					State: domain.CallbackStateAccepted, Version: 2,
+				},
+			})
+		case "/acp/v1/requests/" + reqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: reqID, State: "in_progress", ProtocolVersion: domain.RequestProtocolTaskResult})
+		case "/acp/v1/requests/" + reqID + "/cards/" + cardID + "/reviews/" + rvID:
+			hitCardEndpoint = true
+			_ = json.NewEncoder(w).Encode(domain.CardReview{
+				ID: rvID, RequestID: reqID, CardID: cardID, ResultVersion: 1, Round: 1, Cycle: 1,
+				State: domain.RequestReviewDegraded, BaseRevision: sha, HeadRevision: sha,
+			})
+		case "/acp/v1/requests/" + reqID + "/reviews/" + rvID:
+			hitReqEndpoint = true
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	det, err := FetchCallbackDetails(t.Context(), client, cbID)
+	if err != nil {
+		t.Fatalf("FetchCallbackDetails: %v", err)
+	}
+	if !hitCardEndpoint || hitReqEndpoint {
+		t.Fatalf("expected card-scoped review endpoint only, hitCard=%v hitReq=%v", hitCardEndpoint, hitReqEndpoint)
+	}
+	if det.Review == nil || det.Review.ID != rvID || det.Review.State != domain.RequestReviewDegraded {
+		t.Fatalf("expected populated Review from CardReview endpoint, got %+v", det.Review)
+	}
+	wantCmd := "artelctl requests review --request " + reqID + " --card " + cardID + " --review " + rvID
+	if det.Commands.ShowReview != wantCmd {
+		t.Fatalf("expected Commands.ShowReview=%q, got %q", wantCmd, det.Commands.ShowReview)
+	}
+}

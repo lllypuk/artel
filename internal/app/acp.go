@@ -1603,7 +1603,27 @@ func (w *ACPWorkers) updateVerifiedWorkspaceRepoDir(ctx context.Context, project
 	w.Runtime.UpdateLiveRepoDirs(projUpdates, wsUpdates)
 }
 
+func (w *ACPWorkers) isNonGitProject(ctx context.Context, projectID string) (bool, error) {
+	if w.Database == nil || projectID == "" {
+		return false, nil
+	}
+	proj, found, err := w.Database.Project(ctx, projectID)
+	if err != nil || !found {
+		return false, err
+	}
+	return proj.EffectiveWorkspaceMode() == domain.ProjectWorkspaceModeNone, nil
+}
+
 func (w *ACPWorkers) verifyClaimedTurnRepo(ctx context.Context, a *store.ACPAssignment, claimedRepoDir string) (string, string, error) {
+	if nonGit, err := w.isNonGitProject(ctx, a.ProjectID); err != nil {
+		return mapTurnLookupError(ctx, ctx, err, "ACP turn timed out during project lookup")
+	} else if nonGit {
+		info, statErr := os.Stat(a.Workspace)
+		if statErr != nil || !info.IsDir() {
+			return "non-git project workspace directory unavailable", acp.FailurePreflight, nil
+		}
+		return "", "", nil
+	}
 	fn, _ := currentRepoInspector()
 	liveRepo, repoErr := fn(ctx, a.Workspace)
 	if repoErr != nil {
@@ -1638,6 +1658,247 @@ func (w *ACPWorkers) verifyClaimedTurnRepo(ctx context.Context, a *store.ACPAssi
 	return "", "", nil
 }
 
+func (w *ACPWorkers) prepareArtifactCardWorkspaceInGitProject(ctx context.Context, a *store.ACPAssignment, card domain.RequestCard, workspaces *RequestWorkspaces) (worktree.VerifiedWorkspace, func(), error) {
+	if w.Database == nil {
+		ws, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace)
+		return ws, nil, err
+	}
+	inputs, err := w.Database.LoadArtifactTurnInputs(ctx, a.RequestID, card.ID)
+	if err != nil {
+		return worktree.VerifiedWorkspace{}, nil, err
+	}
+	gitBin, err := resolveTrustedGitBinary()
+	if err != nil {
+		return worktree.VerifiedWorkspace{}, nil, err
+	}
+	parentDir := filepath.Join(filepath.Clean(w.Paths.DataDir)+".worktrees", "artifact-inputs")
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return worktree.VerifiedWorkspace{}, nil, err
+	}
+	rawSnapDir, err := os.MkdirTemp(parentDir, card.ID+"-*")
+	if err != nil {
+		return worktree.VerifiedWorkspace{}, nil, err
+	}
+	snapDir := rawSnapDir
+	if resolved, evalErr := filepath.EvalSymlinks(rawSnapDir); evalErr == nil && filepath.IsAbs(resolved) {
+		snapDir = resolved
+	}
+	cleanup := func() { removeReadOnlyTree(snapDir) }
+	// #nosec G302 -- Private ephemeral snapshot directory for artifact task inputs.
+	if err := os.Chmod(snapDir, 0o700); err != nil {
+		cleanup()
+		return worktree.VerifiedWorkspace{}, nil, err
+	}
+	if err := exportArtifactTurnInputsSnapshot(ctx, gitBin, inputs, snapDir); err != nil {
+		cleanup()
+		return worktree.VerifiedWorkspace{}, nil, err
+	}
+	projectRoot := inputs.ProjectRoot
+	if projectRoot == "" {
+		projectRoot = a.Workspace
+	}
+	return worktree.VerifiedWorkspace{
+		Binding: store.RequestWorkspace{
+			RequestID:     a.RequestID,
+			ProjectRoot:   projectRoot,
+			RepoCommonDir: inputs.RepoCommonDir,
+			BaseRevision:  inputs.BaseRevision,
+			WorktreePath:  snapDir,
+			State:         store.RequestWorkspaceReady,
+		},
+	}, cleanup, nil
+}
+
+func exportArtifactTurnInputsSnapshot(ctx context.Context, gitBin string, inputs store.ArtifactTurnInputs, destRoot string) error {
+	switch len(inputs.GitDeps) {
+	case 0:
+		if inputs.BaseRevision == "" || inputs.ProjectRoot == "" {
+			return nil
+		}
+		if err := exportExactRevisionTreeSnapshot(ctx, gitBin, inputs.ProjectRoot, inputs.BaseRevision, destRoot); err != nil {
+			return err
+		}
+	case 1:
+		dep := inputs.GitDeps[0]
+		sourceDir := dep.WorktreePath
+		if sourceDir == "" {
+			sourceDir = inputs.ProjectRoot
+		}
+		if err := exportExactRevisionTreeSnapshot(ctx, gitBin, sourceDir, dep.HeadRevision, destRoot); err != nil {
+			return err
+		}
+	default:
+		for _, dep := range inputs.GitDeps {
+			depDest := filepath.Join(destRoot, "deps", dep.CardID)
+			if err := os.MkdirAll(depDest, 0o700); err != nil {
+				return err
+			}
+			sourceDir := dep.WorktreePath
+			if sourceDir == "" {
+				sourceDir = inputs.ProjectRoot
+			}
+			if err := exportExactRevisionTreeSnapshot(ctx, gitBin, sourceDir, dep.HeadRevision, depDest); err != nil {
+				return err
+			}
+		}
+	}
+	if err := writeArtifactDepSnapshots(destRoot, inputs.ArtifactDeps); err != nil {
+		return err
+	}
+	return chmodArtifactSnapshotFilesReadOnly(destRoot)
+}
+
+func chmodArtifactSnapshotFilesReadOnly(destRoot string) error {
+	root, err := os.OpenRoot(destRoot)
+	if err != nil {
+		return err
+	}
+	err = chmodArtifactSnapshotDir(root, ".")
+	closeErr := root.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	// Protect the root directory itself against unlink/rename replacement.
+	// #nosec G302 -- Read-only owner-only directory mode for immutable snapshot inputs.
+	return os.Chmod(destRoot, 0o500)
+}
+
+func chmodArtifactSnapshotDir(root *os.Root, dir string) error {
+	f, err := root.Open(dir)
+	if err != nil {
+		return err
+	}
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return readErr
+	}
+	for _, entry := range entries {
+		rel := entry.Name()
+		if dir != "." {
+			rel = filepath.Join(dir, rel)
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if entry.IsDir() {
+			if err := chmodArtifactSnapshotDir(root, rel); err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		perm := os.FileMode(0o400)
+		if info.Mode().Perm()&0o100 != 0 {
+			perm = 0o500
+		}
+		rf, err := root.Open(rel)
+		if err != nil {
+			return err
+		}
+		chErr := rf.Chmod(perm)
+		_ = rf.Close()
+		if chErr != nil {
+			return chErr
+		}
+	}
+	if dir != "." {
+		df, err := root.Open(dir)
+		if err != nil {
+			return err
+		}
+		chErr := df.Chmod(0o500)
+		_ = df.Close()
+		if chErr != nil {
+			return chErr
+		}
+	}
+	return nil
+}
+
+func runOptionalCleanup(fn func()) {
+	if fn != nil {
+		fn()
+	}
+}
+
+func (w *ACPWorkers) prepareTaskResultOrRequestWorkspace(
+	ctx context.Context,
+	a *store.ACPAssignment,
+	workspaces *RequestWorkspaces,
+) (worktree.VerifiedWorkspace, func(), error) {
+	if !domain.ProtocolUsesTaskResult(a.ProtocolVersion) || a.Participant == domain.Coordinator {
+		verified, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace)
+		return verified, nil, err
+	}
+	if w.Database != nil {
+		val, rErr := w.Database.ReadRequest(ctx, store.RequestTarget{
+			Action: "card", Actor: domain.RequestOwner, RequestID: a.RequestID, CardID: a.Participant,
+		}, store.RequestQuery{})
+		if rErr != nil {
+			return worktree.VerifiedWorkspace{}, nil, rErr
+		}
+		if c, ok := val.(domain.RequestCard); ok {
+			if c.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
+				return w.prepareArtifactCardWorkspaceInGitProject(ctx, a, c, workspaces)
+			}
+			// Do not permanently pin a per-card worktree while a planned card
+			// is still held in consultation=pending or waiting on unaccepted
+			// dependencies (directed message-only turns must reply without
+			// blocking on PrepareCard before dependencies are accepted).
+			if c.State == "planned" && (c.InConsultation() || (c.DependenciesReady != nil && !*c.DependenciesReady)) {
+				verified, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace)
+				return verified, nil, err
+			}
+		}
+	}
+	verified, err := workspaces.PrepareCard(ctx, a.RequestID, a.Participant, a.Workspace)
+	return verified, nil, err
+}
+
+func (w *ACPWorkers) prepareVerifiedNonGitTurnWorkspace(
+	ctx context.Context,
+	a *store.ACPAssignment,
+	p acp.Profile,
+) (worktree.VerifiedWorkspace, func(), string, store.ACPTurnFinish, error) {
+	if !w.safeRoots(a.Workspace, p.Home) {
+		return worktree.VerifiedWorkspace{}, nil, "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+	}
+	if domain.ProtocolUsesTaskResult(a.ProtocolVersion) {
+		verified, cleanupWS, prepErr := w.prepareNonGitArtifactTurnWorkspace(ctx, a)
+		if prepErr != nil {
+			runOptionalCleanup(cleanupWS)
+			if errors.Is(prepErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return worktree.VerifiedWorkspace{}, nil, "ACP turn timed out during workspace preparation", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, nil
+			}
+			if ctx.Err() != nil {
+				return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, nil
+			}
+			return worktree.VerifiedWorkspace{}, nil, SafeWorkspaceReason(prepErr), store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		}
+		if !w.safeRoots(verified.Binding.WorktreePath, p.Home) {
+			runOptionalCleanup(cleanupWS)
+			return worktree.VerifiedWorkspace{}, nil, "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		}
+		return verified, cleanupWS, "", store.ACPTurnFinish{}, nil
+	}
+	verified := worktree.VerifiedWorkspace{
+		Binding: store.RequestWorkspace{
+			RequestID:    a.RequestID,
+			ProjectRoot:  a.Workspace,
+			WorktreePath: a.Workspace,
+			State:        store.RequestWorkspaceReady,
+		},
+	}
+	return verified, nil, "", store.ACPTurnFinish{}, nil
+}
+
 func (w *ACPWorkers) prepareVerifiedTurnWorkspace(
 	ctx context.Context,
 	a *store.ACPAssignment,
@@ -1646,28 +1907,44 @@ func (w *ACPWorkers) prepareVerifiedTurnWorkspace(
 	boundBinding *domain.ProjectACPBinding,
 	claimedRepoDir string,
 	workspaces *RequestWorkspaces,
-) (worktree.VerifiedWorkspace, string, store.ACPTurnFinish, error) {
-	verified, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace)
+) (worktree.VerifiedWorkspace, func(), string, store.ACPTurnFinish, error) {
+	if nonGit, err := w.isNonGitProject(ctx, a.ProjectID); err != nil {
+		reason, kind, mappedErr := mapTurnLookupError(ctx, ctx, err, "ACP turn timed out during project lookup")
+		if mappedErr != nil {
+			return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, mappedErr
+		}
+		if reason != "" {
+			return worktree.VerifiedWorkspace{}, nil, reason, store.ACPTurnFinish{FailureKind: kind}, nil
+		}
+		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, nil
+	} else if nonGit {
+		return w.prepareVerifiedNonGitTurnWorkspace(ctx, a, p)
+	}
+	verified, cleanupWS, err := w.prepareTaskResultOrRequestWorkspace(ctx, a, workspaces)
 	if err != nil {
+		runOptionalCleanup(cleanupWS)
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return worktree.VerifiedWorkspace{}, "ACP turn timed out during workspace preparation", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, nil
+			return worktree.VerifiedWorkspace{}, nil, "ACP turn timed out during workspace preparation", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, nil
 		}
 		if ctx.Err() != nil {
-			return worktree.VerifiedWorkspace{}, "", store.ACPTurnFinish{}, nil
+			return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, nil
 		}
-		return worktree.VerifiedWorkspace{}, SafeWorkspaceReason(err), store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return worktree.VerifiedWorkspace{}, nil, SafeWorkspaceReason(err), store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
 	if boundBinding != nil && (verified.Binding.ProjectRoot != boundBinding.CanonicalRoot || verified.Binding.RepoCommonDir != boundBinding.RepoCommonDir) {
-		return worktree.VerifiedWorkspace{}, "bound ACP profile or repository identity changed before dispatch", store.ACPTurnFinish{ProfileKey: key, FailureKind: acp.FailureConfig}, nil
+		runOptionalCleanup(cleanupWS)
+		return worktree.VerifiedWorkspace{}, nil, "bound ACP profile or repository identity changed before dispatch", store.ACPTurnFinish{ProfileKey: key, FailureKind: acp.FailureConfig}, nil
 	}
 	if verified.Binding.RepoCommonDir != claimedRepoDir {
+		runOptionalCleanup(cleanupWS)
 		w.updateVerifiedWorkspaceRepoDir(ctx, a.ProjectID, a.Workspace, verified.Binding.RepoCommonDir)
-		return worktree.VerifiedWorkspace{}, "", store.ACPTurnFinish{}, store.ErrACPNoLongerReady
+		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, store.ErrACPNoLongerReady
 	}
 	if !w.safeRoots(verified.Binding.WorktreePath, p.Home) {
-		return worktree.VerifiedWorkspace{}, "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		runOptionalCleanup(cleanupWS)
+		return worktree.VerifiedWorkspace{}, nil, "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
-	return verified, "", store.ACPTurnFinish{}, nil
+	return verified, cleanupWS, "", store.ACPTurnFinish{}, nil
 }
 
 func (w *ACPWorkers) verifyTurnBoundaryPaths(
@@ -1678,9 +1955,17 @@ func (w *ACPWorkers) verifyTurnBoundaryPaths(
 	boundBinding *domain.ProjectACPBinding,
 	verified worktree.VerifiedWorkspace,
 ) (repoRoots, launchBlockedPaths []string, reason, failureKind string) {
-	repoRoots, err := collectRepositoryBoundaryRoots(ctx, verified.Binding.ProjectRoot, verified.Binding.WorktreePath, verified.Binding.RepoCommonDir)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	var repoRootsErr error
+	if verified.Binding.RepoCommonDir == "" {
+		repoRoots = []string{verified.Binding.ProjectRoot}
+		if verified.Binding.WorktreePath != "" && verified.Binding.WorktreePath != verified.Binding.ProjectRoot {
+			repoRoots = append(repoRoots, verified.Binding.WorktreePath)
+		}
+	} else {
+		repoRoots, repoRootsErr = collectRepositoryBoundaryRoots(ctx, verified.Binding.ProjectRoot, verified.Binding.WorktreePath, verified.Binding.RepoCommonDir)
+	}
+	if repoRootsErr != nil {
+		if errors.Is(repoRootsErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, nil, "ACP turn timed out during repository verification", acp.FailureTimeout
 		}
 		if ctx.Err() != nil {
@@ -1719,49 +2004,53 @@ func (w *ACPWorkers) preflightTurn(
 	key string,
 	claimedRepoDir string,
 	workspaces *RequestWorkspaces,
-) (worktree.VerifiedWorkspace, *planningSkillTurn, []string, string, store.ACPTurnFinish, error) {
+) (worktree.VerifiedWorkspace, func(), *planningSkillTurn, []string, string, store.ACPTurnFinish, error) {
 	boundBinding, reason, failureKind, err := w.checkTurnProfilePreconditions(ctx, snap, a, p, key)
 	if err != nil {
-		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, err
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, "", store.ACPTurnFinish{}, err
 	}
 	if ctx.Err() != nil && reason == "" {
-		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, "", store.ACPTurnFinish{}, nil
 	}
 	if reason != "" {
-		return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, reason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
 	}
 	if reason := w.validateTurnPrerequisites(a, p, artelctl); reason != "" {
-		return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, reason, store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
 	if err := w.checkAdmission(); err != nil {
-		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, err
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, "", store.ACPTurnFinish{}, err
 	}
 	if reason, failureKind, err := w.verifyClaimedTurnRepo(ctx, a, claimedRepoDir); err != nil {
-		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, err
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, "", store.ACPTurnFinish{}, err
 	} else if ctx.Err() != nil && reason == "" {
-		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, "", store.ACPTurnFinish{}, nil
 	} else if reason != "" {
-		return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{FailureKind: failureKind}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, reason, store.ACPTurnFinish{FailureKind: failureKind}, nil
 	}
-	verified, reason, failObs, err := w.prepareVerifiedTurnWorkspace(ctx, a, p, key, boundBinding, claimedRepoDir, workspaces)
+	verified, cleanupWS, reason, failObs, err := w.prepareVerifiedTurnWorkspace(ctx, a, p, key, boundBinding, claimedRepoDir, workspaces)
 	if err != nil || reason != "" || (ctx.Err() != nil && verified.Binding.WorktreePath == "") {
-		return worktree.VerifiedWorkspace{}, nil, nil, reason, failObs, err
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, reason, failObs, err
 	}
 	repoRoots, blockedPaths, reason, failureKind := w.verifyTurnBoundaryPaths(ctx, instance, artelctl, p, boundBinding, verified)
 	if reason != "" {
-		return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
+		runOptionalCleanup(cleanupWS)
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, reason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
 	}
 	if ctx.Err() != nil {
-		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
+		runOptionalCleanup(cleanupWS)
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, "", store.ACPTurnFinish{}, nil
 	}
 	planningSkill, blockReason, failureKind, cancelled := w.resolveTurnPlanningSkill(ctx, instance, a, verified.Binding, p.PlanningSkill, repoRoots)
 	if cancelled {
-		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
+		runOptionalCleanup(cleanupWS)
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, "", store.ACPTurnFinish{}, nil
 	}
 	if blockReason != "" {
-		return worktree.VerifiedWorkspace{}, nil, nil, blockReason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
+		runOptionalCleanup(cleanupWS)
+		return worktree.VerifiedWorkspace{}, nil, nil, nil, blockReason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
 	}
-	return verified, planningSkill, blockedPaths, "", store.ACPTurnFinish{}, nil
+	return verified, cleanupWS, planningSkill, blockedPaths, "", store.ACPTurnFinish{}, nil
 }
 
 func (w *ACPWorkers) persistPromptStart(
@@ -1794,10 +2083,11 @@ func (w *ACPWorkers) persistPromptStart(
 func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntimeSnapshot, a *store.ACPAssignment, p acp.Profile, claimedRepoDir string, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	artelctl := snap.Resolved.Config.Artelctl
 	key := p.Key(a.Workspace)
-	verified, planningSkill, blockedPaths, reason, failObs, err := w.preflightTurn(ctx, instance, snap, artelctl, a, p, key, claimedRepoDir, workspaces)
+	verified, cleanupWS, planningSkill, blockedPaths, reason, failObs, err := w.preflightTurn(ctx, instance, snap, artelctl, a, p, key, claimedRepoDir, workspaces)
 	if err != nil || reason != "" || (ctx.Err() != nil && verified.Binding.WorktreePath == "") {
 		return reason, failObs, key, store.ACPTurnStart{}, err
 	}
+	defer runOptionalCleanup(cleanupWS)
 	file, cleanupGrant, publishReason, err := w.publishAssignmentGrant(ctx, snap, instance, a)
 	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 		return "ACP turn timed out before credential publication", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, key, store.ACPTurnStart{}, nil
@@ -2016,11 +2306,19 @@ const (
 
 	coordinatorTechOpsMCPGuidance = `For intermediate verification of a submitted card revision (such as host tests or browser checks unavailable inside a sandboxed developer session), inspect existing operations first with artel_tech_ops (do not duplicate an already queued or running candidate_check or candidate_review for the same revision). When trusted host verifiers are configured, call artel_run_tech_op (card, expected_version, revision, kind="candidate_check" with optional profile, or kind="candidate_review" selectively when revmux is configured) and end the turn immediately so arteld executes the check. Never route routine technical verification, host tests, or code review through artel_ask (artel_ask is strictly for genuine owner product or policy choices). Do not run heavy named profiles or candidate_review on every minor intermediate edit, and never spend the final remaining review round on intermediate candidate_review because candidate_review shares the request review round budget with the mandatory final artel_request_review; intermediate tech-ops never replace required final acceptance_checks (artel_run_checks) or mandatory final artel_request_review. On unavailable or interrupted tech-ops, inspect the recorded error/diagnosis instead of blindly retrying in a loop, and call artel_retry_tech_op only when safe.`
 
+	coordinatorTaskResultTechOpsCLIGuidance = `For intermediate verification of a submitted card revision (such as host tests or browser checks unavailable inside a sandboxed developer session), inspect existing operations first with tech-ops list (do not duplicate an already queued or running candidate_check or candidate_review for the same card revision). When trusted host verifiers are configured, run tech-ops run --card CARD_ID --expected-version VERSION --revision SHA --kind candidate_check [--profile NAME] (or --kind candidate_review selectively when revmux is configured) and end the turn immediately so arteld executes the check. Never route routine technical verification, host tests, or code review through ask. Do not spend the final remaining review round of a card on intermediate candidate_review because candidate_review shares THAT CARD's per-card review round budget with that card's mandatory request-review (sibling card budgets are isolated); intermediate tech-ops never replace required per-card acceptance_checks (run-checks --card) or mandatory per-card request-review (--card). On unavailable or interrupted tech-ops, inspect the recorded error/diagnosis instead of blindly retrying in a loop, and use tech-ops retry --op OP_ID only when safe.`
+
+	coordinatorTaskResultTechOpsMCPGuidance = `For intermediate verification of a submitted card revision (such as host tests or browser checks unavailable inside a sandboxed developer session), inspect existing operations first with artel_tech_ops (do not duplicate an already queued or running candidate_check or candidate_review for the same card revision). When trusted host verifiers are configured, call artel_run_tech_op (card, expected_version, revision, kind="candidate_check" with optional profile, or kind="candidate_review" selectively when revmux is configured) and end the turn immediately so arteld executes the check. Never route routine technical verification, host tests, or code review through artel_ask. Do not spend the final remaining review round of a card on intermediate candidate_review because candidate_review shares THAT CARD's per-card review round budget with that card's mandatory artel_request_review (sibling card budgets are isolated); intermediate tech-ops never replace required per-card acceptance_checks (artel_run_checks with card) or mandatory per-card artel_request_review (with card). On unavailable or interrupted tech-ops, inspect the recorded error/diagnosis instead of blindly retrying in a loop, and call artel_retry_tech_op only when safe.`
+
 	coordinatorReviewBudgetExhaustedCLIGuidance = `If a review round already passed for the current revision and card versions, close normally via close regardless of review_budget.exhausted; otherwise when review_budget.exhausted is true in show (or review-budget), do not call request-review and do not ask the owner about follow-up because follow-up requires state=done: first check review_budget.pause—if review_budget.pause is present (mode="local_rework" or "paused"), do NOT call ask with --review-id or ask to authorize review-continue on new revisions (under local_rework perform owner-requested rework, accept cards when ready, optionally post one brief factual summary message to owner, and end the turn cleanly because arteld emits review_candidate_ready and waits for the owner's explicit review-continue or next command; genuine product/scope questions remain allowed via ask without --review-id). When review_budget.pause is absent, inspect review_budget.latest_review_state and review_budget.available_actions: if owner_review_continue_on_new_revision is available once fixes are verified on a new commit SHA and review_budget.latest_review_state is not "passed" (and owner_review_pause is available), ask the owner via ask passing --review-id <review_budget.latest_review_id> with clear options (+1 via review-continue on that SHA, local rework without repeated review asks via review-pause --mode local_rework, or pause via review-pause --mode paused); if review_budget.latest_review_state is "passed" (rework changed the candidate after the final allowed review passed) and owner_review_continue_on_new_revision is available, ask an ordinary owner decision via ask WITHOUT --review-id and without pause options explaining how the owner can authorize review-continue on the new SHA; otherwise report review_budget.unavailable_reasons and wait for an actionable owner decision.`
 
 	coordinatorReviewBudgetExhaustedMCPGuidance = `If a review round already passed for the current revision and card versions, close normally via artel_close regardless of review_budget.exhausted; otherwise when review_budget.exhausted is true in artel_show, do not call artel_request_review and do not ask the owner about follow-up because follow-up requires state=done: first check review_budget.pause—if review_budget.pause is present (mode="local_rework" or "paused"), do NOT call artel_ask with review_id or ask to authorize review-continue on new revisions (under local_rework perform owner-requested rework, accept cards when ready, optionally post one brief factual summary artel_message to owner, and end the turn cleanly because arteld emits review_candidate_ready and waits for the owner's explicit review-continue or next command; genuine product/scope questions remain allowed via artel_ask without review_id). When review_budget.pause is absent, inspect review_budget.latest_review_state and review_budget.available_actions: if owner_review_continue_on_new_revision is available once fixes are verified on a new commit SHA and review_budget.latest_review_state is not "passed" (and owner_review_pause is available), ask the owner via artel_ask passing review_id set to review_budget.latest_review_id with clear options (+1 via review-continue on that SHA, local rework without repeated review asks via review-pause --mode local_rework, or pause via review-pause --mode paused); if review_budget.latest_review_state is "passed" (rework changed the candidate after the final allowed review passed) and owner_review_continue_on_new_revision is available, ask an ordinary owner decision via artel_ask WITHOUT review_id and without pause options explaining how the owner can authorize review-continue on the new SHA; otherwise report review_budget.unavailable_reasons and wait for an actionable owner decision.`
 
 	coordinatorCloseSummaryGuidance = `Write --summary only on close, in the owner's language (matching the request goal), as one concise coherent summary across all cards (at most 8192 UTF-8 bytes): explain what changed relative to the original goal, how to use the result, what was verified, what limitations remain, and what action (if any) is required from the owner. Do not duplicate the exact local revision SHA, workspace/branch path, or unpublished local-delivery status in --summary because the CLI displays those structured fields separately from the recorded request data.`
+
+	coordinatorTaskResultDecompositionGuidance = `You are operating under task_result_v1: decompose the request yourself into the minimal set of independently valuable, independently acceptable tasks (no epics or intermediate groups). Apply the independence test before creating any task: can this task's result be accepted and used even if a subsequent task fails verification? If not, they are steps of ONE task. NEVER split one indivisible feature into separate analysis, code, testing, review, or internal documentation tasks; one request may legitimately produce a single task. Only create a separate test, research, or report task when that test or report is itself a separately ordered deliverable. For every task card, you MUST declare its executable deliverable contract via add-card (title, optional depends_on, and required spec fields: expected_result, acceptance_criteria, verification_method, plus optional subject, deliverable_kind="git"|"artifact", delivery_target="local"|"mr"). Each Git task runs in its own isolated branch (artel/task/<card-id>) and worktree so independent tasks never mix commits; inspect each card's own diff/revision rather than stacking unrelated sibling commits. Verification, review round budgets, pauses, and blocks are strictly per-task: when review_required is true on a deliverable_kind="git" task, request per-card revmux review via request-review --card CARD_ID --revision SHA --verification TEXT (scope "task" default or "chain") and end the turn so arteld executes revmux on that card without consuming sibling card budgets (revmux does not apply to deliverable_kind="artifact" tasks); when acceptance_criteria is set, run per-card checks via run-checks --card CARD_ID --revision SHA for Git tasks or run-checks --card CARD_ID (without --revision) for artifact tasks when kind="artifact" checks apply. A blocked or budget-exhausted task does NOT block ready independent sibling tasks—continue accepting and finishing independent tasks while the blocked task awaits explicit owner +1 grant (review-continue --card CARD_ID) or guidance. Accept each task independently once its candidate result satisfies all criteria and required per-card checks/reviews via move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action accept --reason TEXT (without changing --revision): local tasks transition straight to done with an immutable CardResult version, while delivery_target="mr" tasks transition to pull_request with publication_state tracking publication separately from local acceptance (never treat a local commit as a published MR). For fixes call move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action rework --reason TEXT (without --revision); reworking an upstream task invalidates affected dependents (including already done ones) to reverify_required while preserving immutable prior result history. Close the request only after ALL tasks are complete (all cards done and delivery targets met) with close --verification TEXT --summary TEXT (and every --card-version ID@VERSION for multi-card requests; pass --revision SHA for a single-card Git request, or omit --revision for independent multi-branch or artifact deliverables). `
+
+	developerTaskResultGuidance = `You are working under task_result_v1. Move planned work to development via move --card CARD_ID --state development --expected-version VERSION. For deliverable_kind="git", work only in your own isolated per-task branch (artel/task/<card-id>) and worktree (never edit sibling tasks or share another task's branch; inspect accepted upstream artifact dependencies via card-results --card DEP_CARD_ID), implement the complete deliverable including its own unit/integration tests when it is a feature/fix, verify it locally, and submit your candidate commit via move --card CARD_ID --state review --expected-version NEW_VERSION --revision FULL_SHA [--evidence TEXT] (or submit-candidate --card CARD_ID --expected-version NEW_VERSION --summary TEXT and end the turn without another move when sandboxed without .git write access). For deliverable_kind="artifact", produce the verified artifact content without any Git commit/revision (accepted upstream artifact dependencies are mounted read-only under deps/artifacts/<dep-card-id>/ and readable via card-results --card DEP_CARD_ID) and submit via move --card CARD_ID --state review --expected-version NEW_VERSION --artifact-content TEXT --evidence TEXT [--artifact-media-type text/markdown]. Each submission creates a new immutable result_version pinned to your current accepted dependency result versions. When review_status="rework_requested", inspect the transition reason and channel messages, update against current accepted dependencies, verify locally, and resubmit inside the current stage via move --card CARD_ID --state CURRENT_STAGE --review-action resubmit --expected-version VERSION (--revision NEW_SHA or --artifact-content TEXT --evidence TEXT, or submit-candidate for Git tasks). When review_status="reverify_required", do NOT call resubmit directly; wait for the coordinator to either re-accept or explicitly request rework (and reply via message --recipient coordinator --text TEXT if addressed).`
 
 	coordinatorReviewFlowGuidance = `The card ID is its developer address. Reply to real developer questions via message. Only the responsible developer starts development, submits a full commit SHA to review, and resubmits after rework. Do not confuse intermediate review acceptance with approve-card: approve-card is strictly for authorizing a planned card held in consultation="pending", never for reviewing submitted work. Do not manually move cards to done or roll a card back from review to development; in review_flow_v1, cards stay in their post-submission stage (review, testing, pull_request, or release) and transition to done atomically only on successful close. Review the submitted local revision (review_status="pending_review" or "reverify_required") and act inside the card's current stage by passing --state matching that current stage and --review-action: for intermediate acceptance call move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action accept --reason TEXT (without changing --revision) to confirm the presented revision and current dependencies, setting review_status="accepted" so dependent cards may proceed; for a correction call move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action rework --reason TEXT (without --revision) to clear the submitted revision, invalidate accepted dependents to reverify_required, and wake the developer via a work-wake, and send any detailed review findings via message when its prerequisites are accepted; when requesting rework on a card whose prerequisites are not yet accepted (for example, when both a prerequisite and a dependent card need rework), put the findings in the rework move's --reason and defer sending an addressed message to that dependency-blocked card until its prerequisites are accepted again so a directed message does not preempt the runnable prerequisite. If woken solely by a waiting acknowledgment from a dependency-blocked card while a prerequisite card can still run, do not reply back to the blocked card and do not end the turn without a handoff; direct your handoff message to the runnable prerequisite card (or perform the next actionable step on it) so the prerequisite proceeds. When a dependent card enters reverify_required after a prerequisite changed, inspect its saved revision against the updated base once prerequisites are accepted again and either confirm it without a dummy commit via move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action accept --reason TEXT or request fixes via move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action rework --reason TEXT (without --revision). Once all cards have valid intermediate acceptance (review_status="accepted" with no pending rework or reverify_required), verify the original scenario on the final or integrated revision. If close reports "wait for developer turn before close", yield to the named card: end this turn after your acceptance or other handoff. If you have not recorded a handoff this turn, first send that card one addressed message asking it to handle the pending channel messages. Do not retry close in this turn. If review_required is false, close with the exact --revision, --verification, --summary and every --card-version ID@VERSION for integrated work; close atomically records the verified snapshot and moves all cards to done. If review_required is true, request an external revmux review via request-review --revision SHA --verification TEXT (and every --card-version ID@VERSION for integrated work; without --summary), then end this turn immediately to release the project slot so the daemon executes revmux. When woken after a review round, inspect reviews and review --review UUID: if passed for the current revision and card versions, close with --revision, --verification, --summary (and every --card-version ID@VERSION for integrated work) to finish and atomically move cards to done; if failed, assign fixes on affected cards with move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action rework --reason TEXT (without --revision) and send findings via message only to cards whose prerequisites are accepted (putting findings in --reason and deferring addressed messages to dependency-blocked cards until their prerequisites are accepted again), then after developer resubmit re-accept affected cards, re-verify the original scenario, and (if review_budget.exhausted is false) call request-review again; if degraded, inspect the incomplete sources without treating the round as passed and do not auto-retry in a loop (if retrying within round limits, issue one explicit request-review with --retry-of REVIEW_ID and end the turn); on error, interrupted, or reached round limits, do not retry blindly and wait for explicit owner instructions. ` + coordinatorReviewBudgetExhaustedCLIGuidance + ` `
 
@@ -2045,6 +2343,12 @@ func assignmentMCPRoleGuidance(a *store.ACPAssignment) string {
 	if a.Participant != domain.Coordinator && a.ExecutionMode == domain.ExecutionModeDirect {
 		return "You are the responsible developer running in direct execution mode (no LLM coordinator; arteld handles verification, review, and close automatically). Your card ID is " + a.Participant + `. Inspect artel_show, artel_card (card=CARD_ID), artel_transitions (card=CARD_ID), artel_channel, and artel_decisions. Move planned work to development via artel_move (card=CARD_ID, state="development", expected_version=VERSION), implement and verify the local change, and either record a local git commit and submit via artel_move (card=CARD_ID, state="review", expected_version=NEW_VERSION, revision=FULL_SHA) or call artel_submit_candidate (card=CARD_ID, expected_version=NEW_VERSION, summary=TEXT) and end the turn without another artel_move so arteld atomically commits and runs automated checks/review. When in a review stage with review_status="rework_requested", inspect the transition reason and channel findings, implement the fixes, test them, and resubmit via artel_move (state=CURRENT_STAGE, review_action="resubmit", expected_version=VERSION, revision=NEW_SHA) or artel_submit_candidate (card=CARD_ID, expected_version=VERSION, summary=TEXT) and end the turn. Do NOT attempt to accept, close, or message a coordinator; use artel_ask_owner (question, scope, options, recommendation) ONLY when a genuine product/policy choice requires the owner's decision, then end the turn and wait for the answer.`
 	}
+	if a.ProtocolVersion == domain.RequestProtocolTaskResult {
+		if a.Participant == domain.Coordinator {
+			return `You are the coordinator operating under task_result_v1. Check review_required, acceptance_criteria, progress, task_progress, and continuation in artel_show. ` + coordinatorTaskResultDecompositionGuidance + ` Start a todo request with artel_start. Create task cards via artel_add_card (title, optional depends_on, optional consultation, required spec: expected_result, acceptance_criteria, verification_method, optional subject, deliverable_kind, delivery_target). For per-card revmux reviews and acceptance checks, pass card=CARD_ID to artel_request_review, artel_reviews, artel_review, artel_run_checks, and artel_checks. Reuse explicitly confirmed owner decisions within the same project and scope; use artel_ask only for genuine new owner choices. ` + coordinatorMCPRequestPlanGuidance + ` ` + coordinatorTaskResultTechOpsMCPGuidance + ` Review each task's submitted immutable CardResult independently via artel_move (review_action="accept" or "rework") and close the request via artel_close only when every task is complete.`
+		}
+		return "You are the responsible developer under task_result_v1. Your card ID is " + a.Participant + `. Inspect artel_card (card=CARD_ID), artel_transitions (card=CARD_ID), and artel_plan (read-only). If consultation="pending", do not edit files, commit, or move the card; send one grounded proposal via artel_message (recipient="coordinator", text) and end the turn. If dependencies_ready is false, do not edit files or start development; reply via artel_message (recipient="coordinator", text) and end the turn. Otherwise move planned work to development via artel_move (card=CARD_ID, state="development", expected_version=VERSION). For deliverable_kind="git", work only in your own isolated per-task branch/worktree (inspect accepted upstream artifact dependencies via artel_card_results with card=DEP_CARD_ID), implement the complete deliverable including its tests, verify locally, and submit via artel_move (state="review", expected_version=NEW_VERSION, revision=FULL_SHA, evidence=TEXT) or artel_submit_candidate. For deliverable_kind="artifact", produce the verified artifact content without any Git commit/revision (accepted upstream artifact dependencies are mounted read-only under deps/artifacts/<dep-card-id>/ and readable via artel_card_results) and submit via artel_move (state="review", expected_version=NEW_VERSION, artifact_content=TEXT, artifact_media_type="text/markdown", evidence=TEXT). When review_status="rework_requested", fix and resubmit via artel_move (state=CURRENT_STAGE, review_action="resubmit", expected_version=VERSION, ...). When review_status="reverify_required", do NOT call resubmit directly; wait for the coordinator to re-accept or request rework (replying via artel_message if addressed).`
+	}
 	if a.ProtocolVersion == domain.RequestProtocolReviewFlow {
 		if a.Participant == domain.Coordinator {
 			return `You are the coordinator. Check review_required, acceptance_criteria, progress, and continuation in artel_show (when continuation is present, inspect parent_request_id, pinned_base_revision, carried_unmet_checks, and carried_notes before planning; waivers and remote delivery permissions are never inherited), inspect artel_checks when acceptance_criteria is set, and inspect artel_reviews (and artel_review with review UUID for findings or stop reasons). When acceptance_criteria is set, artel_close requires all required trusted verifier checks to pass (or have an explicit owner waiver) on the exact final revision: once all cards are ready/accepted, inspect artel_checks for that exact revision—if any required check is missing or stale call artel_run_checks (revision, plus card_versions with every CARD_UUID@VERSION for multi-card requests) and end the turn so arteld executes the isolated checks; if any check is queued or running end the turn and wait; if any check failed assign developer rework and re-run artel_run_checks on the new revision; if every required check is already passed or waived for that exact revision, do NOT call artel_run_checks again and proceed directly to artel_close (if review_required is false) or inspect artel_reviews to close if a review round already passed for that exact revision and card_versions (otherwise follow the artel_request_review rules below). Start a todo request with artel_start. Choose scope and decomposition via artel_add_card (title, optional depends_on array, optional consultation boolean). Reuse explicitly confirmed owner decisions within the same project and scope; when applying a confirmed decision, finish creating any needed cards and dependencies first and briefly record the applied decision in the request channel for a ready card (an informational artel_message to owner does not wake any agent and is never a reason to end the turn by itself). Use artel_ask (question, scope, options array, recommendation) only for genuine new product/policy choices for the owner. For complex/risky work, selectively create one consultation=true card, message that card via artel_message (recipient=CARD_ID, text), end the turn, and after the developer replies authorize via artel_approve_card (card, expected_version, reason, optional title, depends_on or clear_depends_on). ` + coordinatorMCPRequestPlanGuidance + ` ` + coordinatorTechOpsMCPGuidance + ` The card ID is its developer address. Reply to real developer questions via artel_message. Only the responsible developer starts development, submits a full commit SHA to review, and resubmits after rework. Do not confuse intermediate review acceptance with artel_approve_card: artel_approve_card is strictly for authorizing a planned card held in consultation="pending", never for reviewing submitted work. In review_flow_v1, never move cards manually to done or roll back from review to development; cards stay in their post-submission stage (review, testing, pull_request, or release) and transition to done atomically only on successful artel_close. Review submitted revisions (review_status="pending_review" or "reverify_required") inside the card's current stage via artel_move passing card, state (current stage), expected_version, review_action ("accept" without revision, or "rework" without revision to clear the submitted revision, invalidate accepted dependents to reverify_required, and wake the developer), and reason. On rework for a card whose prerequisites are not yet accepted, put findings in reason and defer addressed artel_message until prerequisites are accepted again so a directed message does not preempt the runnable prerequisite. If woken solely by a waiting acknowledgment from a dependency-blocked card while a prerequisite card can still run, do not reply back to the blocked card and do not end the turn without a handoff; direct your handoff message to the runnable prerequisite card (or perform the next actionable step on it) so the prerequisite proceeds. When a dependent card enters reverify_required after a prerequisite changed, inspect its saved revision against the updated base once prerequisites are accepted again and either confirm it without a dummy commit via artel_move (review_action="accept", reason, without changing revision) or request fixes via artel_move (review_action="rework", reason, without revision). Once all cards have review_status="accepted" with no pending rework or reverify_required, verify the original scenario on the final/integrated revision. If artel_close reports "wait for developer turn before close", yield to the named card: end this turn after your acceptance or other handoff; if you have not recorded a handoff this turn, first send that card one addressed artel_message asking it to handle the pending channel messages, and do not retry artel_close in this turn. If review_required is false, finish via artel_close passing revision, verification, summary (in the owner's language, <= 8192 UTF-8 bytes, without duplicating SHA/path/delivery status), and card_versions (array of "CARD_UUID@VERSION"). If review_required is true, check artel_reviews first: if there is no passed round for the current revision and card_versions, do NOT request another review of an already-failed unchanged revision—for a failed round, inspect artel_review findings, assign fixes on affected cards via artel_move (state=current stage, expected_version, review_action="rework", reason, without revision) and send findings via artel_message only to cards whose prerequisites are accepted (putting findings in reason and deferring addressed messages to dependency-blocked cards), then after developer resubmit re-accept affected cards, re-verify the original scenario, and (if review_budget.exhausted is false) call artel_request_review on the new revision; for a fresh verified revision call artel_request_review (revision, verification, card_versions) and end the turn immediately so arteld runs revmux; for a degraded round inspect incomplete sources without treating the round as passed and do not auto-retry in a loop (if retrying within round limits, issue one explicit artel_request_review with retry_of set to the degraded review UUID and end the turn); on error, interrupted, or reached round limits, do not retry blindly and wait for explicit owner instructions (` + coordinatorReviewBudgetExhaustedMCPGuidance + `); once a round passes for the current revision and card_versions, call artel_close.`
@@ -2060,6 +2364,12 @@ func assignmentMCPRoleGuidance(a *store.ACPAssignment) string {
 func assignmentPromptWithCommon(a *store.ACPAssignment, common, coordPlanGuidance string) string {
 	if a.Participant != domain.Coordinator && a.ExecutionMode == domain.ExecutionModeDirect {
 		return common + "You are the responsible developer running in direct execution mode (no LLM coordinator; arteld handles verification, review, and close automatically). Your card ID is " + a.Participant + `. Inspect show, card --card CARD_ID, transitions --card CARD_ID, channel, and decisions. Move planned work to development via move --card CARD_ID --state development --expected-version VERSION, implement and verify the local change, and either record a local git commit and submit via move --card CARD_ID --state review --expected-version NEW_VERSION --revision FULL_SHA or call submit-candidate --card CARD_ID --expected-version NEW_VERSION --summary TEXT and end the turn without another move so arteld atomically commits and runs automated checks/review. When in a review stage with review_status="rework_requested", inspect the transition reason and channel findings, implement the fixes, test them, and resubmit via move --card CARD_ID --state CURRENT_STAGE --review-action resubmit --expected-version VERSION --revision NEW_SHA or submit-candidate --card CARD_ID --expected-version VERSION --summary TEXT and end the turn. Do NOT attempt to accept, close, or message a coordinator; use ask --question TEXT --scope TEXT --option OPT --recommendation TEXT ONLY when a genuine product/policy choice requires the owner's decision, then end the turn and wait for the answer.`
+	}
+	if a.ProtocolVersion == domain.RequestProtocolTaskResult {
+		if a.Participant == domain.Coordinator {
+			return common + `You are the coordinator operating under task_result_v1. Check review_required, acceptance_criteria, progress, task_progress, and continuation in show. Start a todo request with start. ` + coordinatorTaskResultDecompositionGuidance + ` ` + coordinatorPlanningConsultationGuidance + ` ` + coordPlanGuidance + ` ` + coordinatorTaskResultTechOpsCLIGuidance + ` ` + coordinatorCloseSummaryGuidance
+		}
+		return common + "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect card --card CARD_ID (including spec, workspace, result_state, state, review_status, dependencies_ready and unsatisfied_dependencies) and its transitions. If dependencies_ready is false, do not edit files, commit code, start development, or resubmit; send an addressed reply via message --recipient coordinator --text TEXT before ending the turn. ` + developerPlanningConsultationGuidance + ` ` + developerRequestPlanGuidance + ` ` + developerTaskResultGuidance
 	}
 	if a.ProtocolVersion == domain.RequestProtocolReviewFlow {
 		if a.Participant == domain.Coordinator {
@@ -2102,7 +2412,7 @@ func formatCoordinatorDeliveryChecksCapability(cfg *acp.DeliveryChecksConfig, mc
 // and candidate_review availability — never commands, paths, env, or secrets)
 // to review_flow_v1 coordinator prompts.
 func appendCoordinatorProjectTechOpsCapabilities(base string, a *store.ACPAssignment, proj *acp.Project, mcp bool) string {
-	if a == nil || proj == nil || a.Participant != domain.Coordinator || a.ProtocolVersion != domain.RequestProtocolReviewFlow {
+	if a == nil || proj == nil || a.Participant != domain.Coordinator || !domain.ProtocolUsesReviewFlow(a.ProtocolVersion) {
 		return base
 	}
 	var parts []string

@@ -146,8 +146,9 @@ func setupVerifiedClosedRequest(t *testing.T, goal string) *deliveryTestEnv {
 	reqRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{
 		Action: "create", Actor: domain.RequestOwner,
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: proj.ID,
-		Goal:      goal,
+		ProjectID:       proj.ID,
+		Goal:            goal,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatalf("create request: %v", err)

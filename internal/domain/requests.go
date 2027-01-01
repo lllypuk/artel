@@ -18,6 +18,10 @@ const (
 	// RequestProtocolReviewFlow identifies v0.3.0 requests with explicit
 	// in-stage review actions, intermediate acceptance, and atomic done on close.
 	RequestProtocolReviewFlow = "review_flow_v1"
+	// RequestProtocolTaskResult identifies requests where each task card owns an
+	// isolated deliverable, immutable versioned results, verification, budget,
+	// acceptance, and publication boundary while the request aggregates progress.
+	RequestProtocolTaskResult = "task_result_v1"
 
 	// Explicit in-stage review actions for RequestProtocolReviewFlow.
 	CardReviewActionAccept   = "accept"
@@ -44,10 +48,22 @@ const (
 	CardTransitionActionCloseDone             = "close_done"
 )
 
+// ProtocolUsesReviewFlow reports whether version uses explicit in-stage review
+// actions and intermediate acceptance (review_flow_v1 and task_result_v1).
+func ProtocolUsesReviewFlow(version string) bool {
+	return version == RequestProtocolReviewFlow || version == RequestProtocolTaskResult
+}
+
+// ProtocolUsesTaskResult reports whether version uses per-task minimal
+// deliverables and immutable CardResult versions (task_result_v1).
+func ProtocolUsesTaskResult(version string) bool {
+	return version == RequestProtocolTaskResult
+}
+
 // SupportedRequestProtocol reports whether version is a known request workflow
 // protocol that this binary may mutate and schedule.
 func SupportedRequestProtocol(version string) bool {
-	return version == RequestProtocolLegacy || version == RequestProtocolReviewFlow
+	return version == RequestProtocolLegacy || ProtocolUsesReviewFlow(version)
 }
 
 // IsRequestClosed reports whether the request has reached a terminal state.
@@ -107,6 +123,8 @@ type RequestNumberLookup struct {
 
 type RequestDiffPatch struct {
 	RequestID         string `json:"request_id"`
+	CardID            string `json:"card_id,omitempty"`
+	ResultVersion     int64  `json:"result_version,omitempty"`
 	ProjectID         string `json:"project_id"`
 	Scope             string `json:"scope"`
 	BaseRevision      string `json:"base_revision,omitempty"`
@@ -140,6 +158,7 @@ type Request struct {
 	AcceptanceStatus      RequestAcceptanceStatus        `json:"acceptance_status,omitempty"`
 	AcceptanceChecks      []AcceptanceCheckOutcome       `json:"acceptance_checks,omitempty"`
 	Progress              *RequestProgressSummary        `json:"progress,omitempty"`
+	TaskProgress          *RequestTaskProgress           `json:"task_progress,omitempty"`
 	Continuation          *RequestContinuation           `json:"continuation,omitempty"`
 	Workspace             *RequestWorkspace              `json:"workspace"`
 	Result                *RequestResult                 `json:"result"`
@@ -155,10 +174,16 @@ func (r Request) IsLegacyProtocol() bool {
 	return r.ProtocolVersion == RequestProtocolLegacy
 }
 
-// UsesReviewFlow reports whether the request uses the v0.3.0 in-stage review
-// and intermediate acceptance workflow.
+// UsesReviewFlow reports whether the request uses the in-stage review
+// and intermediate acceptance workflow (review_flow_v1 or task_result_v1).
 func (r Request) UsesReviewFlow() bool {
-	return r.ProtocolVersion == RequestProtocolReviewFlow
+	return ProtocolUsesReviewFlow(r.ProtocolVersion)
+}
+
+// UsesTaskResult reports whether the request uses per-task deliverables and
+// immutable CardResult versions (task_result_v1).
+func (r Request) UsesTaskResult() bool {
+	return ProtocolUsesTaskResult(r.ProtocolVersion)
 }
 
 // EffectiveExecutionMode returns "direct" or "coordinator" (defaulting empty
@@ -217,21 +242,25 @@ type CardAcceptance struct {
 }
 
 type RequestCard struct {
-	ID                      string          `json:"id"`
-	ShortID                 int64           `json:"short_id,omitempty"`
-	RequestID               string          `json:"request_id"`
-	Title                   string          `json:"title"`
-	Developer               string          `json:"developer"`
-	DependsOn               []string        `json:"depends_on"`
-	State                   string          `json:"state"`
-	Consultation            string          `json:"consultation,omitempty"`
-	ReviewStatus            string          `json:"review_status,omitempty"`
-	ReviewRound             int             `json:"review_round,omitempty"`
-	Acceptance              *CardAcceptance `json:"acceptance,omitempty"`
-	Revision                string          `json:"revision"`
-	Version                 int64           `json:"version"`
-	DependenciesReady       *bool           `json:"dependencies_ready,omitempty"`
-	UnsatisfiedDependencies []string        `json:"unsatisfied_dependencies,omitempty"`
+	ID                      string            `json:"id"`
+	ShortID                 int64             `json:"short_id,omitempty"`
+	RequestID               string            `json:"request_id"`
+	Title                   string            `json:"title"`
+	Spec                    *TaskSpec         `json:"spec,omitempty"`
+	Developer               string            `json:"developer"`
+	DependsOn               []string          `json:"depends_on"`
+	State                   string            `json:"state"`
+	Consultation            string            `json:"consultation,omitempty"`
+	ReviewStatus            string            `json:"review_status,omitempty"`
+	ReviewRound             int               `json:"review_round,omitempty"`
+	Acceptance              *CardAcceptance   `json:"acceptance,omitempty"`
+	Revision                string            `json:"revision"`
+	Version                 int64             `json:"version"`
+	Workspace               *RequestWorkspace `json:"workspace,omitempty"`
+	ResultState             *CardResultState  `json:"result_state,omitempty"`
+	ReviewBudget            *CardReviewBudget `json:"review_budget,omitempty"`
+	DependenciesReady       *bool             `json:"dependencies_ready,omitempty"`
+	UnsatisfiedDependencies []string          `json:"unsatisfied_dependencies,omitempty"`
 }
 
 // InConsultation reports whether the card is held in planned state for
@@ -249,6 +278,22 @@ func (c RequestCard) HasValidAcceptance() bool {
 		c.Acceptance.Version > 0 &&
 		c.Acceptance.Revision != "" &&
 		c.Acceptance.Revision == c.Revision
+}
+
+// HasValidTaskResultAcceptance reports whether a task_result_v1 card currently
+// holds a structurally valid acceptance (either in a post-submission review/PR
+// stage awaiting publication, or already done locally).
+func (c RequestCard) HasValidTaskResultAcceptance() bool {
+	if (!CardReviewStage(c.State) && c.State != "done") ||
+		c.ReviewStatus != CardReviewStatusAccepted ||
+		c.Acceptance == nil ||
+		c.Acceptance.Version <= 0 {
+		return false
+	}
+	if c.Spec != nil && c.Spec.EffectiveDeliverableKind() == DeliverableKindArtifact {
+		return true
+	}
+	return c.Acceptance.Revision != "" && c.Acceptance.Revision == c.Revision
 }
 
 type CardTransition struct {
@@ -413,4 +458,31 @@ func CanCoordinatorPerformReviewFlowMove(from, to, reviewAction string) bool {
 func CanPerformReviewFlowMove(from, to, reviewAction string) bool {
 	return CanDeveloperPerformReviewFlowMove(from, to, reviewAction) ||
 		CanCoordinatorPerformReviewFlowMove(from, to, reviewAction)
+}
+
+// CanCoordinatorPerformTaskResultMove reports whether the coordinator may
+// perform a stage move or explicit in-stage review action in task_result_v1.
+// Unlike review_flow_v1, task_result_v1 owns pull_request and done as server
+// acceptance/publication outcomes (only review -> testing is a manual stage
+// advance) and permits rework on accepted pull_request or done cards while the
+// request remains open.
+func CanCoordinatorPerformTaskResultMove(from, to, reviewAction string) bool {
+	if reviewAction == CardReviewActionRework && from == "done" && (to == "done" || to == "review") {
+		return true
+	}
+	if reviewAction != "" {
+		if from == to && (from == "review" || from == "testing") &&
+			(reviewAction == CardReviewActionAccept || reviewAction == CardReviewActionRework) {
+			return true
+		}
+		return from == "pull_request" && to == "pull_request" && reviewAction == CardReviewActionRework
+	}
+	return from == "review" && to == "testing"
+}
+
+// CanPerformTaskResultMove reports whether any role may perform a stage move or
+// explicit in-stage review action in task_result_v1.
+func CanPerformTaskResultMove(from, to, reviewAction string) bool {
+	return CanDeveloperPerformReviewFlowMove(from, to, reviewAction) ||
+		CanCoordinatorPerformTaskResultMove(from, to, reviewAction)
 }

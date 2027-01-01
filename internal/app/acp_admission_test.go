@@ -39,7 +39,7 @@ func TestACPWorkersAdmissionLossBlocksTurnLaunchAndPromptStart(t *testing.T) {
 			created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 				Actor: domain.RequestOwner, Action: "create",
 			}, uuid.NewV4().String(), store.RequestInput{
-				ProjectID: p.ID, Goal: "Check ACP admission fence",
+				ProjectID: p.ID, Goal: "Check ACP admission fence", ProtocolVersion: domain.RequestProtocolReviewFlow,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -161,7 +161,7 @@ func TestACPWorkersAdmissionLossBlocksReviewBeforeLaunch(t *testing.T) {
 	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: p.ID, Goal: "Check review admission fence",
+		ProjectID: p.ID, Goal: "Check review admission fence", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)

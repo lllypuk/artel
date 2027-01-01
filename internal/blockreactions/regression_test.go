@@ -821,3 +821,24 @@ func TestScopedWatchDeduplicatesInjectedDuplicateFrameOnReconnect(t *testing.T) 
 		t.Fatalf("unexpected final cursor: exists=%v err=%v state=%+v", exists, err, saved)
 	}
 }
+
+// Observable failure (Revmux 03-final #6): card review block reaction
+// recommendations MUST include --card when BlockReactionReviewContext.CardID is set.
+func TestDeterministicAnalyzerCardReviewIncludesCardFlag(t *testing.T) {
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	rvID := uuid.NewV4().String()
+	res := DeterministicAnalyzer{}.Analyze(t.Context(), domain.BlockReaction{
+		ID: uuid.NewV4().String(), RequestID: reqID, BlockSource: domain.RequestBlockSourceReview, ReviewID: rvID,
+	}, domain.BlockReactionContext{
+		RequestID: reqID, ProjectID: uuid.NewV4().String(), BlockSource: domain.RequestBlockSourceReview, CauseCode: domain.BlockCauseReviewDegraded,
+		Review: &domain.BlockReactionReviewContext{
+			ReviewID: rvID, CardID: cardID, Round: 1, Cycle: 1, TotalRounds: 1,
+			State: string(domain.RequestReviewDegraded), SourcesExpected: 2, SourcesReported: 1, SourcesDegradedCount: 1,
+		},
+	})
+	wantFlag := "--request " + reqID + " --card " + cardID + " --review " + rvID
+	if res.Recommendation == nil || len(res.Recommendation.Options) == 0 || !strings.Contains(res.Recommendation.Options[0].Summary, wantFlag) {
+		t.Fatalf("expected --card flag in card review block reaction option, got %+v", res.Recommendation)
+	}
+}

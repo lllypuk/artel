@@ -650,6 +650,8 @@ for raw in sys.stdin:
         return res.stdout, res.stderr
 
     def owner_cli(self, group, sub, *args, expect_rc=0, parse_json=True):
+        if group == "requests" and sub == "create" and "--protocol" not in args and "--execution-mode" not in args:
+            args = (*args, "--protocol", "review_flow_v1")
         return self.run_cli(
             group, sub,
             "--endpoint", self.proxy.endpoint,

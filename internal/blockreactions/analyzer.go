@@ -185,6 +185,10 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 	if head == "" {
 		head = "unknown"
 	}
+	cardFlag := ""
+	if rv.CardID != "" {
+		cardFlag = " --card " + rv.CardID
+	}
 
 	switch classification {
 	case domain.BlockCauseReviewRoundLimitFailed:
@@ -204,7 +208,7 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 			Options: []domain.BlockRecommendationOption{
 				{
 					Label:   "Inspect final review findings",
-					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to read the %d gating finding(s) from round %d.", blockCtx.RequestID, rv.ReviewID, rv.GatingCount, rv.Round),
+					Summary: fmt.Sprintf("Run artelctl requests review --request %s%s --review %s to read the %d gating finding(s) from round %d.", blockCtx.RequestID, cardFlag, rv.ReviewID, rv.GatingCount, rv.Round),
 				},
 				{
 					Label:   "Inspect branch and fix locally",
@@ -235,7 +239,7 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 			Options: []domain.BlockRecommendationOption{
 				{
 					Label:   "Inspect degraded final review",
-					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to inspect degraded sources and any recorded findings.", blockCtx.RequestID, rv.ReviewID),
+					Summary: fmt.Sprintf("Run artelctl requests review --request %s%s --review %s to inspect degraded sources and any recorded findings.", blockCtx.RequestID, cardFlag, rv.ReviewID),
 				},
 				{
 					Label:   "Check review tooling health",
@@ -263,7 +267,7 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 			Options: []domain.BlockRecommendationOption{
 				{
 					Label:   "Inspect degraded review",
-					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to inspect missing or degraded review sources.", blockCtx.RequestID, rv.ReviewID),
+					Summary: fmt.Sprintf("Run artelctl requests review --request %s%s --review %s to inspect missing or degraded review sources.", blockCtx.RequestID, cardFlag, rv.ReviewID),
 				},
 				{
 					Label:   "Allow explicit degraded retry",
@@ -286,7 +290,7 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 			Options: []domain.BlockRecommendationOption{
 				{
 					Label:   "Inspect interrupted review",
-					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to verify recorded status and head revision.", blockCtx.RequestID, rv.ReviewID),
+					Summary: fmt.Sprintf("Run artelctl requests review --request %s%s --review %s to verify recorded status and head revision.", blockCtx.RequestID, cardFlag, rv.ReviewID),
 				},
 				{
 					Label:   "Confirm clean state then decide",
@@ -309,7 +313,7 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 			Options: []domain.BlockRecommendationOption{
 				{
 					Label:   "Inspect review error",
-					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s and artelctl projects readiness --project %s.", blockCtx.RequestID, rv.ReviewID, blockCtx.ProjectID),
+					Summary: fmt.Sprintf("Run artelctl requests review --request %s%s --review %s and artelctl projects readiness --project %s.", blockCtx.RequestID, cardFlag, rv.ReviewID, blockCtx.ProjectID),
 				},
 				{
 					Label:   "Decide manually after inspection",

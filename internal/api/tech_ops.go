@@ -150,7 +150,7 @@ func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.
 		return
 	}
 	if pre.NeedsTipVerify && workspaces != nil {
-		if err := workspaces.VerifyCandidateReviewTip(opCtx, target.RequestID, pre.Revision); err != nil {
+		if err := workspaces.VerifyCandidateReviewTip(opCtx, target.RequestID, pre.CardID, pre.Revision); err != nil {
 			publicError(w, err)
 			return
 		}
@@ -201,7 +201,7 @@ func handleRetryRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.S
 		return
 	}
 	if pre.NeedsTipVerify && workspaces != nil {
-		if err := workspaces.VerifyCandidateReviewTip(opCtx, target.RequestID, pre.Revision); err != nil {
+		if err := workspaces.VerifyCandidateReviewTip(opCtx, target.RequestID, pre.CardID, pre.Revision); err != nil {
 			publicError(w, err)
 			return
 		}

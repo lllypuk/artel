@@ -20,7 +20,7 @@ func TestRequestsCLIReviewBudgetAndContinue(t *testing.T) {
 	h.s.SetACPClock(nil)
 
 	var req domain.Request
-	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI review-continue test")), &req); err != nil {
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "CLI review-continue test")), &req); err != nil {
 		t.Fatal(err)
 	}
 	coordFile := filepath.Join(h.priv, "coord-cont.grant")
@@ -135,7 +135,7 @@ func TestReviewPauseResumeAndAtomicDecisionCLI(t *testing.T) {
 	h.ws.SetReviewPolicies(map[string]store.ReviewPolicy{h.proj.ID: {MaxRounds: 1}})
 
 	var req domain.Request
-	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI review-pause test")), &req); err != nil {
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "CLI review-pause test")), &req); err != nil {
 		t.Fatal(err)
 	}
 	coordFile := filepath.Join(h.priv, "coord-pause.grant")
@@ -277,7 +277,7 @@ func TestCloseExternalCLIExpectedReviewIDValidationAndEndToEnd(t *testing.T) {
 
 	// Set up an unblocked idle request at 3/3 review limit (cliReviewHarness MaxRounds=3).
 	var req domain.Request
-	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI Final-88")), &req); err != nil {
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--protocol", domain.RequestProtocolReviewFlow, "--goal", "CLI Final-88")), &req); err != nil {
 		t.Fatal(err)
 	}
 	coordFile := filepath.Join(h.priv, "coord-f88.grant")

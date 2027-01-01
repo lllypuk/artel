@@ -12,8 +12,10 @@ import (
 )
 
 type deliverRevisionDTO struct {
-	Action   domain.DeliveryAction `json:"action"`
-	Revision string                `json:"revision"`
+	Action                domain.DeliveryAction `json:"action"`
+	Revision              string                `json:"revision"`
+	TargetBranch          string                `json:"target_branch,omitempty"`
+	ExpectedResultVersion *int64                `json:"expected_result_version,omitempty"`
 }
 
 // WithRevisionDelivery configures the RevisionDeliveryService used by the HTTP
@@ -50,6 +52,18 @@ func mountDeliveryPolicy(mux *http.ServeMux, s *store.Store, svc *app.RevisionDe
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/deliveries/{delivery}/resolve", func(w http.ResponseWriter, r *http.Request) {
 		handleResolveRevisionDelivery(w, r, s)
+	})
+	mux.HandleFunc("GET /acp/v1/requests/{request}/cards/{card}/deliveries", func(w http.ResponseWriter, r *http.Request) {
+		handleListCardDeliveries(w, r, s)
+	})
+	mux.HandleFunc("POST /acp/v1/requests/{request}/cards/{card}/deliveries", func(w http.ResponseWriter, r *http.Request) {
+		handleDeliverCard(w, r, svc)
+	})
+	mux.HandleFunc("GET /acp/v1/requests/{request}/cards/{card}/deliveries/{delivery}", func(w http.ResponseWriter, r *http.Request) {
+		handleGetCardDelivery(w, r, s)
+	})
+	mux.HandleFunc("POST /acp/v1/requests/{request}/cards/{card}/deliveries/{delivery}/resolve", func(w http.ResponseWriter, r *http.Request) {
+		handleResolveCardDelivery(w, r, s)
 	})
 }
 
@@ -133,29 +147,9 @@ func handleListRevisionDeliveries(w http.ResponseWriter, r *http.Request, s *sto
 		publicError(w, domain.Invalid("canonical request UUID required"))
 		return
 	}
-	params, err := parseStrictQueryParams(r)
-	if err != nil {
-		publicError(w, err)
+	after, limit, ok := parseDeliveryPageQuery(w, r)
+	if !ok {
 		return
-	}
-	var after int64
-	var limit int
-	for name, values := range params {
-		switch name {
-		case "after":
-			after, err = parseCanonicalNonNegInt64(values[0])
-		case "limit":
-			limit, err = strconv.Atoi(values[0])
-			if err == nil && (limit < 1 || limit > 100 || strconv.Itoa(limit) != values[0]) {
-				err = domain.Invalid("invalid delivery page limit")
-			}
-		default:
-			err = domain.Invalid("unknown request query")
-		}
-		if err != nil {
-			publicError(w, domain.Invalid("invalid delivery query"))
-			return
-		}
 	}
 	page, err := s.ListRevisionDeliveries(r.Context(), reqID, after, limit)
 	sendJSONValue(w, page, err)
@@ -221,5 +215,129 @@ func handleResolveRevisionDelivery(w http.ResponseWriter, r *http.Request, s *st
 		return
 	}
 	res, err := s.ResolveRevisionDelivery(r.Context(), reqID, deliveryID, m.Key, in)
+	sendStoreResult(w, res, err)
+}
+
+func handleListCardDeliveries(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	if err := requireRequestOwner(r); err != nil {
+		publicError(w, err)
+		return
+	}
+	reqID := r.PathValue("request")
+	cardID := r.PathValue("card")
+	if !validCanonicalNonNilUUID(reqID) || !validCanonicalNonNilUUID(cardID) {
+		publicError(w, domain.Invalid("canonical request and card UUIDs required"))
+		return
+	}
+	after, limit, ok := parseDeliveryPageQuery(w, r)
+	if !ok {
+		return
+	}
+	page, err := s.ListCardDeliveries(r.Context(), reqID, cardID, after, limit)
+	sendJSONValue(w, page, err)
+}
+
+func parseDeliveryPageQuery(w http.ResponseWriter, r *http.Request) (int64, int, bool) {
+	params, err := parseStrictQueryParams(r)
+	if err != nil {
+		publicError(w, err)
+		return 0, 0, false
+	}
+	var after int64
+	var limit int
+	for name, values := range params {
+		switch name {
+		case "after":
+			after, err = parseCanonicalNonNegInt64(values[0])
+		case "limit":
+			limit, err = strconv.Atoi(values[0])
+			if err == nil && (limit < 1 || limit > 100 || strconv.Itoa(limit) != values[0]) {
+				err = domain.Invalid("invalid delivery page limit")
+			}
+		default:
+			err = domain.Invalid("unknown request query")
+		}
+		if err != nil {
+			publicError(w, domain.Invalid("invalid delivery query"))
+			return 0, 0, false
+		}
+	}
+	return after, limit, true
+}
+
+func handleDeliverCard(w http.ResponseWriter, r *http.Request, svc *app.RevisionDeliveryService) {
+	m, ok := requireOwnerNoQueryMutation(w, r)
+	if !ok {
+		return
+	}
+	reqID := r.PathValue("request")
+	cardID := r.PathValue("card")
+	if !validCanonicalNonNilUUID(reqID) || !validCanonicalNonNilUUID(cardID) {
+		publicError(w, domain.Invalid("canonical request and card UUIDs required"))
+		return
+	}
+	var dto deliverRevisionDTO
+	if !decodeResultJSON(w, r, &dto, []string{"action", "revision", "target_branch", "expected_result_version"}, []string{"action", "revision"}) {
+		return
+	}
+	var expectedResultVersion int64
+	if dto.ExpectedResultVersion != nil {
+		if *dto.ExpectedResultVersion < 1 {
+			publicError(w, domain.Invalid("expected_result_version must be a positive integer"))
+			return
+		}
+		expectedResultVersion = *dto.ExpectedResultVersion
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+
+	res, err := svc.DeliverCardResult(ctx, app.DeliverCardInput{
+		Actor:                 domain.RequestOwner,
+		RequestID:             reqID,
+		CardID:                cardID,
+		IdempotencyKey:        m.Key,
+		Action:                dto.Action,
+		Revision:              dto.Revision,
+		TargetBranch:          dto.TargetBranch,
+		ExpectedResultVersion: expectedResultVersion,
+	})
+	sendStoreResult(w, res, err)
+}
+
+func handleGetCardDelivery(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	if !requireOwnerNoQuery(w, r) {
+		return
+	}
+	reqID := r.PathValue("request")
+	cardID := r.PathValue("card")
+	deliveryID := r.PathValue("delivery")
+	if !validCanonicalNonNilUUID(reqID) || !validCanonicalNonNilUUID(cardID) || !validCanonicalNonNilUUID(deliveryID) {
+		publicError(w, domain.Invalid("canonical request, card, and delivery UUIDs required"))
+		return
+	}
+	detail, err := s.CardDeliveryDetail(r.Context(), reqID, cardID, deliveryID)
+	sendJSONValue(w, detail, err)
+}
+
+func handleResolveCardDelivery(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	m, ok := requireOwnerNoQueryMutation(w, r)
+	if !ok {
+		return
+	}
+	reqID := r.PathValue("request")
+	cardID := r.PathValue("card")
+	deliveryID := r.PathValue("delivery")
+	if !validCanonicalNonNilUUID(reqID) || !validCanonicalNonNilUUID(cardID) || !validCanonicalNonNilUUID(deliveryID) {
+		publicError(w, domain.Invalid("canonical request, card, and delivery UUIDs required"))
+		return
+	}
+	var in store.ResolveRevisionDeliveryInput
+	allowed := []string{"expected_version", "resolution", "reason", "external_ref"}
+	required := []string{"expected_version", "resolution", "reason"}
+	if !decodeResultJSON(w, r, &in, allowed, required) {
+		return
+	}
+	res, err := s.ResolveCardDelivery(r.Context(), reqID, cardID, deliveryID, m.Key, in)
 	sendStoreResult(w, res, err)
 }

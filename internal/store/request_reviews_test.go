@@ -154,6 +154,9 @@ func (b *reviewStoreBoard) setProjectReviewMode(mode domain.ReviewMode) {
 
 func (b *reviewStoreBoard) mutate(reqID, actor, cardID, action string, in RequestInput) Result {
 	b.t.Helper()
+	if action == "create" && in.ProtocolVersion == "" && in.ExecutionMode != domain.ExecutionModeDirect {
+		in.ProtocolVersion = domain.RequestProtocolReviewFlow
+	}
 	res, err := b.s.MutateRequest(b.t.Context(), RequestTarget{RequestID: reqID, Actor: actor, CardID: cardID, Action: action}, uuid.NewV4().String(), in)
 	if err != nil {
 		b.t.Fatalf("%s failed: %v", action, err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -78,6 +79,16 @@ func FetchCallbackDetailsWithRegistry(ctx context.Context, client *Client, clien
 	return out, nil
 }
 
+func cardReviewAlertCardID(sourceID, participant string) string {
+	if cardID, _, ok := domain.ParseCardReviewSourceID(sourceID); ok && isCanonicalUUID(cardID) {
+		return cardID
+	}
+	if strings.HasPrefix(sourceID, "card-review:") && isCanonicalUUID(participant) {
+		return participant
+	}
+	return ""
+}
+
 func buildDetailsCommands(cb domain.RequestCallback) CallbackDetailsCommands {
 	cmds := CallbackDetailsCommands{
 		ShowCallback: fmt.Sprintf("artelctl callbacks show --callback %s", cb.ID),
@@ -97,7 +108,11 @@ func buildDetailsCommands(cb domain.RequestCallback) CallbackDetailsCommands {
 	case domain.CallbackKindWorkBlocked:
 		cmds.RequestChannel = fmt.Sprintf("artelctl requests channel --request %s", cb.RequestID)
 		if cb.BlockSource == domain.RequestBlockSourceReview && isCanonicalUUID(cb.ReviewID) {
-			cmds.ShowReview = fmt.Sprintf("artelctl requests review --request %s --review %s", cb.RequestID, cb.ReviewID)
+			if cardID := cardReviewAlertCardID(cb.SourceID, cb.Participant); cardID != "" {
+				cmds.ShowReview = fmt.Sprintf("artelctl requests review --request %s --card %s --review %s", cb.RequestID, cardID, cb.ReviewID)
+			} else {
+				cmds.ShowReview = fmt.Sprintf("artelctl requests review --request %s --review %s", cb.RequestID, cb.ReviewID)
+			}
 		}
 	case domain.CallbackKindRequestCompleted:
 		cmds.ShowResult = fmt.Sprintf("artelctl requests result --request %s", cb.RequestID)
@@ -122,18 +137,7 @@ func populateKindDetails(ctx context.Context, client *Client, cb domain.RequestC
 		if cb.BlockSource != domain.RequestBlockSourceReview || !isCanonicalUUID(cb.ReviewID) {
 			return nil
 		}
-		rv, err := client.GetRequestReview(ctx, cb.RequestID, cb.ReviewID)
-		if err != nil {
-			if errors.Is(err, ErrResponseTooLarge) {
-				out.ReviewOmitted = true
-				return nil
-			}
-			if !IsNotFound(err) {
-				return err
-			}
-			return nil
-		}
-		out.Review = &rv
+		return populateReviewDetail(ctx, client, cb, out)
 	case domain.CallbackKindRequestCompleted:
 		out.DeliveryBoundary = "local_git_revision_only"
 		outcome, err := client.GetRequestOutcome(ctx, cb.RequestID)
@@ -145,5 +149,33 @@ func populateKindDetails(ctx context.Context, client *Client, cb domain.RequestC
 		}
 		out.Outcome = &outcome
 	}
+	return nil
+}
+
+func populateReviewDetail(ctx context.Context, client *Client, cb domain.RequestCallback, out *CallbackDetails) error {
+	var (
+		rv  domain.RequestReview
+		err error
+	)
+	if cardID := cardReviewAlertCardID(cb.SourceID, cb.Participant); cardID != "" {
+		var crv domain.CardReview
+		crv, err = client.GetCardReview(ctx, cb.RequestID, cardID, cb.ReviewID)
+		if err == nil {
+			rv = crv.ToRequestReview()
+		}
+	} else {
+		rv, err = client.GetRequestReview(ctx, cb.RequestID, cb.ReviewID)
+	}
+	if err != nil {
+		if errors.Is(err, ErrResponseTooLarge) {
+			out.ReviewOmitted = true
+			return nil
+		}
+		if !IsNotFound(err) {
+			return err
+		}
+		return nil
+	}
+	out.Review = &rv
 	return nil
 }

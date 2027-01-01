@@ -17,10 +17,12 @@ const diffUsageText = `Использование: artel diff N [--chain] [--jso
 
 Показывает проверенный unified patch задачи #N (или UUID), полученный read-only
 из доверенного Git-хранилища arteld (работает и после очистки worktree).
-При передаче номера карточки #N показывает diff её родительского запроса.
+В task_result_v1 при передаче номера карточки #N показывает изолированный diff
+этой задачи (scope=task по умолчанию, или scope=chain с --chain).
+В review_flow_v1 при передаче номера карточки #N показывает diff её родительского запроса.
 
 Флаги:
-  --chain             Показать объединённый diff всей follow-up-цепочки (root.base..result)
+  --chain             Показать объединённый diff цепочки (request: root.base..result; task_result_v1 card: pinned_base..card)
   --json              Вывести структурированный JSON
   --endpoint URL      Адрес локального arteld
   --token-file PATH   Файл токена владельца`
@@ -68,9 +70,30 @@ func diffCmd(args []string, out, errOut io.Writer) int {
 		scope = "chain"
 	}
 	var patch domain.RequestDiffPatch
-	if err := client.getJSON(ctx, "/v1/requests/"+ref.RequestID+"/diff?scope="+scope, &patch); err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel diff: %v\n", err)
-		return 1
+	useCardDiff := false
+	if isCardRef(ref) {
+		var req domain.Request
+		if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID, &req); err != nil {
+			_, _ = fmt.Fprintf(errOut, "artel diff: %v\n", err)
+			return 1
+		}
+		if req.UsesTaskResult() {
+			useCardDiff = true
+			cardScope := "task"
+			if *chainScope {
+				cardScope = "chain"
+			}
+			if err := client.getJSON(ctx, "/v1/requests/"+ref.RequestID+"/cards/"+ref.CardID+"/diff?scope="+cardScope, &patch); err != nil {
+				_, _ = fmt.Fprintf(errOut, "artel diff: %v\n", err)
+				return 1
+			}
+		}
+	}
+	if !useCardDiff {
+		if err := client.getJSON(ctx, "/v1/requests/"+ref.RequestID+"/diff?scope="+scope, &patch); err != nil {
+			_, _ = fmt.Fprintf(errOut, "artel diff: %v\n", err)
+			return 1
+		}
 	}
 	if *asJSON {
 		enc := json.NewEncoder(out)
@@ -95,7 +118,11 @@ func printDiffText(out, errOut io.Writer, ref domain.RequestNumberLookup, patch 
 	}
 	scopeTitle := "локальный diff задачи"
 	if patch.Scope == "chain" {
-		scopeTitle = "объединённый diff follow-up-цепочки"
+		if patch.CardID != "" {
+			scopeTitle = "объединённый diff цепочки зависимостей задачи"
+		} else {
+			scopeTitle = "объединённый diff follow-up-цепочки"
+		}
 	}
 	if isCardRef(ref) {
 		_, _ = fmt.Fprintf(out, "Карточка #%d (запрос %s) · %s · %s · файлов: %d\n", ref.ShortID, formatParentRequestLabel(ref), scopeTitle, patch.Range, patch.ChangedFiles)

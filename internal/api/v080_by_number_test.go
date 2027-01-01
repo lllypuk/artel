@@ -22,7 +22,7 @@ func TestGetRequestByNumberContractAuthAndValidation(t *testing.T) {
 	pBody, _ := json.Marshal(map[string]any{"name": "ByNumProj", "root_path": t.TempDir()})
 	projID := overviewIDFromBody(t, request(t, raw, http.MethodPost, "/v1/projects", string(pBody), uuid.NewV4().String(), http.StatusCreated))
 	reqBody := reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+projID+`","goal":"Resolve by short_id"}`, uuid.NewV4().String(), http.StatusOK)
+		`{"project_id":"`+projID+`","goal":"Resolve by short_id","protocol_version":"review_flow_v1"}`, uuid.NewV4().String(), http.StatusOK)
 	var created domain.Request
 	if err := json.Unmarshal(reqBody, &created); err != nil {
 		t.Fatal(err)

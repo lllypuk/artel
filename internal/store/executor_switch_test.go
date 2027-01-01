@@ -21,7 +21,7 @@ func TestSwitchExecutorNeverClearsRevmuxOrAcceptanceCheckBlock(t *testing.T) {
 
 	proj := mustCreateProject(t, s, "switch-gate-proj")
 	reqRes, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "external gate block preservation",
+		ProjectID: proj.ID, Goal: "external gate block preservation", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func setupShowProjectionFixture(t *testing.T, s *Store, pinnedSHA, wsBaseSHA, ta
 	ctx := t.Context()
 	proj := mustCreateProject(t, s, "v060-show-proj")
 	reqRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
-		ProjectID: proj.ID, Goal: "verify owner-only show projections",
+		ProjectID: proj.ID, Goal: "verify owner-only show projections", ProtocolVersion: domain.RequestProtocolReviewFlow,
 	}, &RequestCommitGuard{
 		VerifiedCreateBase: &VerifiedCreateBase{
 			ProjectID:     proj.ID,

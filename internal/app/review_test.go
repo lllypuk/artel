@@ -400,8 +400,9 @@ func (e *reviewAppEnv) prepareCards(numCards int, integrate bool) (reqID, wtPath
 	e.t.Helper()
 	var req domain.Request
 	raw := e.httpCall(e.ownerCred(), "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]any{
-		"project_id": e.project.ID,
-		"goal":       "Implement multi-card request",
+		"project_id":       e.project.ID,
+		"goal":             "Implement multi-card request",
+		"protocol_version": domain.RequestProtocolReviewFlow,
 	}, 200)
 	if err := json.Unmarshal(raw, &req); err != nil {
 		e.t.Fatal(err)
