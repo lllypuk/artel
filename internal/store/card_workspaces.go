@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -128,6 +129,34 @@ func (s *Store) CardWorkspace(ctx context.Context, cardID string) (RequestWorksp
 		return RequestWorkspace{}, false, err
 	}
 	return ws, found, nil
+}
+
+// ListCardWorkspaces reads all durable per-card workspace bindings for
+// requestID in deterministic card_id order.
+func (s *Store) ListCardWorkspaces(ctx context.Context, requestID string) ([]RequestWorkspace, error) {
+	if !observerUUID(requestID) {
+		return nil, domain.Invalid("canonical request UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	byCard, err := loadCardWorkspacesByRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	out := make([]RequestWorkspace, 0, len(byCard))
+	for _, ws := range byCard {
+		out = append(out, ws)
+	}
+	slices.SortFunc(out, func(a, b RequestWorkspace) int {
+		return strings.Compare(a.CardID, b.CardID)
+	})
+	return out, nil
 }
 
 func loadCardDepAcceptedGitRevsTx(ctx context.Context, tx *sql.Tx, requestID string, dependsOn []string) ([]string, error) {

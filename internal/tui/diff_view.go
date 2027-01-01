@@ -233,7 +233,36 @@ func formatRequestDiffHeader(d *RequestDiffDetail) string {
 	if d.Scope == "chain" {
 		scopeLabel = "diff всей цепочки follow-up"
 	}
+	if d.Patch != nil && d.Patch.CardID != "" {
+		return fmt.Sprintf(" DIFF ЗАДАЧИ %s (карточка %s) · %s · Проект: %s", reqLabel, ShortID(d.Patch.CardID), scopeLabel, SanitizeInline(d.ProjectName))
+	}
 	return fmt.Sprintf(" DIFF ЗАДАЧИ %s · %s · Проект: %s", reqLabel, scopeLabel, SanitizeInline(d.ProjectName))
+}
+
+func diffUnavailableReasonRU(reason string) string {
+	switch reason {
+	case "task_result_select_card":
+		return "в task_result_v1 выберите конкретную карточку"
+	case "artifact_deliverable":
+		return "артефактная карточка без Git-diff"
+	case "no_result_revision":
+		return "у запроса нет итоговой ревизии"
+	case "revisions_unavailable":
+		return "ревизии для сравнения пока недоступны"
+	case "invalid_repository":
+		return "репозиторий недоступен"
+	case "workspace_not_ready":
+		return "рабочая копия ещё не готова"
+	case "workspace_invalid":
+		return "рабочая копия не прошла проверку"
+	case "binding_changed":
+		return "привязка рабочей копии изменилась"
+	default:
+		if reason == "" {
+			return "причина не указана"
+		}
+		return SanitizeInline(reason)
+	}
 }
 
 func renderRequestDiffBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
@@ -255,9 +284,14 @@ func renderRequestDiffBody(s *State, cur *ViewFrame, width, bodyHeight int) []st
 	p := d.Patch
 	if !p.Available {
 		lines = append(lines, styledLine{}, styledLine{
-			text:  "  Патч недоступен: " + SanitizeInline(p.UnavailableReason),
+			text:  "  Патч недоступен: " + diffUnavailableReasonRU(p.UnavailableReason),
 			style: ansiYellow,
 		})
+		if p.Note != "" {
+			for _, wl := range WrapText(SanitizeInline(RedactSecret(p.Note, s.Secret)), max(16, width-2)) {
+				lines = append(lines, styledLine{text: "  " + wl, style: ansiCyan})
+			}
+		}
 		return sliceScrolledLines(lines, cur, bodyHeight)
 	}
 	lines = append(lines, styledLine{

@@ -694,6 +694,7 @@ type CardDiffData struct {
 	ProjectRoot         string
 	RepoCommonDir       string
 	RequestBaseRevision string
+	AcceptedGitDepBase  string
 	CardWorkspace       *RequestWorkspace
 	LatestResult        *domain.CardResult
 	AcceptedResult      *domain.CardResult
@@ -708,7 +709,8 @@ func populateCardDiffResultsTx(ctx context.Context, tx *sql.Tx, requestID, cardI
 	}
 	if st, hasSt, err := loadCardResultStateTx(ctx, tx, cardID); err != nil {
 		return err
-	} else if hasSt && st.AcceptedResultVersion > 0 {
+	} else if hasSt && st.AcceptanceState == domain.CardAcceptanceStateAccepted &&
+		st.AcceptedResultVersion > 0 && st.AcceptedResultVersion == st.LatestResultVersion {
 		if acc, hasAcc, err := loadCardResultByVersionTx(ctx, tx, requestID, cardID, st.AcceptedResultVersion); err != nil {
 			return err
 		} else if hasAcc {
@@ -785,6 +787,17 @@ func (s *Store) LoadCardDiffData(ctx context.Context, requestID, cardID string) 
 	}
 	if err := populateCardDiffResultsTx(ctx, tx, requestID, cardID, &data); err != nil {
 		return CardDiffData{}, err
+	}
+	if len(card.DependsOn) > 0 {
+		depRevs, depErr := loadCardDepAcceptedGitRevsTx(ctx, tx, requestID, card.DependsOn)
+		if depErr != nil {
+			var domErr *domain.Error
+			if !errors.As(depErr, &domErr) || domErr.Code != "conflict" {
+				return CardDiffData{}, depErr
+			}
+		} else if len(depRevs) == 1 {
+			data.AcceptedGitDepBase = depRevs[0]
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return CardDiffData{}, err

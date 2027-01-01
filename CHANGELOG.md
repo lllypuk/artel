@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [0.9.2](https://github.com/lllypuk/artel/releases/tag/v0.9.2) - 2027-01-01
+
+### Fixed
+
+- **Diff and changed-files observation for `task_result_v1` requests (`artel`, `arteltui`, `arteld`):**
+  - Preserved the selected card context when opening request details (`Enter`) from a Kanban card or tree child row so pressing `d` inside `ViewRequest` opens that card's isolated diff (`GET /v1/requests/{request}/cards/{card}/diff`, with `d diff #N` in the footer) instead of showing an empty `base..base` diff from the untouched coordinator branch; tree parent rows continue delegating to the server without guessing a card from a paginated list.
+  - Updated `GET /v1/requests/{id}/diff` (`InspectRequestDiffPatch`) for `task_result_v1` requests without a request-level `Result.Revision` to resolve the full card set server-side: single-Git-card requests return that card's diff (preserving follow-up `scope=chain` root base semantics), while multi-card, artifact-only, or pre-decomposition requests return an explicit `unavailable_reason` (`task_result_select_card`, `artifact_deliverable`, `revisions_unavailable`) with a clear `note` listing card `#N` numbers (surfaced in both `artel diff` and TUI `ViewRequestDiff`).
+  - Updated `InspectCardDiffPatch` to verify the live card branch `HEAD` during active `development`/`rework_requested` work so uncommitted-to-result rework commits are never shadowed by an earlier `CardResult` version, and guarded `AcceptedResult` against stale non-accepted versions.
+  - Updated `GET /v1/kanban/requests/{id}/files` (`ObserveRequestFiles`) for active `task_result_v1` requests to observe ready `card_workspaces` (with shared timeout, binding drift detection, fail-closed partial error handling, and sorted bounded path aggregation) instead of reporting empty changes from the clean coordinator worktree.
+
 ## [0.9.1](https://github.com/lllypuk/artel/releases/tag/v0.9.1) - 2027-01-01
 
 ### Added

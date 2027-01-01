@@ -235,33 +235,37 @@ type RequestBlockerNotice struct {
 
 // RequestDetail holds full on-demand details for one selected request.
 type RequestDetail struct {
-	RequestID        string
-	ProjectName      string
-	KnownState       string
-	DeliveryStage    string
-	Loaded           bool
-	LoadError        string
-	RefreshError     string
-	Request          *domain.Request
-	MetaFailed       bool
-	Metrics          *store.RequestMetricsReport
-	MetricsFailed    bool
-	Cards            []domain.RequestCard
-	CardsFailed      bool
-	Decisions        []domain.RequestDecision
-	DecisionsFailed  bool
-	Reviews          []domain.RequestReview
-	ReviewsFailed    bool
-	BlockerNotices   []RequestBlockerNotice
-	ChannelTruncated bool
-	ChannelFailed    bool
-	HistoryClipped   bool
-	metricsStartedAt time.Time
-	metricsOverview  string
-	Files            *RequestFilesSnapshot
-	FilesFetchedAt   time.Time
-	FilesError       string
-	FilesContext     string
+	RequestID         string
+	ProjectName       string
+	KnownState        string
+	DeliveryStage     string
+	SourceProtocol    string
+	SourceCardID      string
+	SourceCardShortID int64
+	SourceCardTitle   string
+	Loaded            bool
+	LoadError         string
+	RefreshError      string
+	Request           *domain.Request
+	MetaFailed        bool
+	Metrics           *store.RequestMetricsReport
+	MetricsFailed     bool
+	Cards             []domain.RequestCard
+	CardsFailed       bool
+	Decisions         []domain.RequestDecision
+	DecisionsFailed   bool
+	Reviews           []domain.RequestReview
+	ReviewsFailed     bool
+	BlockerNotices    []RequestBlockerNotice
+	ChannelTruncated  bool
+	ChannelFailed     bool
+	HistoryClipped    bool
+	metricsStartedAt  time.Time
+	metricsOverview   string
+	Files             *RequestFilesSnapshot
+	FilesFetchedAt    time.Time
+	FilesError        string
+	FilesContext      string
 }
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
@@ -818,15 +822,27 @@ func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.Reque
 	return updated
 }
 
+func preserveRequestDetailContext(prev, detail *RequestDetail) {
+	if detail.ProjectName == "" {
+		detail.ProjectName = prev.ProjectName
+	}
+	if detail.SourceProtocol == "" {
+		detail.SourceProtocol = prev.SourceProtocol
+	}
+	if detail.SourceCardID == "" {
+		detail.SourceCardID = prev.SourceCardID
+		detail.SourceCardShortID = prev.SourceCardShortID
+		detail.SourceCardTitle = prev.SourceCardTitle
+	}
+}
+
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
 		prev.metricsOverview = ""
 		return prev
 	}
-	if detail.ProjectName == "" {
-		detail.ProjectName = prev.ProjectName
-	}
+	preserveRequestDetailContext(prev, &detail)
 	var partialErrs []string
 	if detail.MetricsFailed && prev.Metrics != nil {
 		detail.Metrics = prev.Metrics
@@ -1175,6 +1191,22 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 		return Action{Kind: ActionNone}
 	}
 	if matchRune(k, "dDвВ") && cur.Request != nil {
+		if cur.Request.SourceCardID != "" && requestDetailUsesTaskResult(cur.Request) {
+			shortID := cur.Request.SourceCardShortID
+			title := cur.Request.SourceCardTitle
+			for _, c := range cur.Request.Cards {
+				if c.ID == cur.Request.SourceCardID {
+					if c.ShortID > 0 {
+						shortID = c.ShortID
+					}
+					if c.Title != "" {
+						title = c.Title
+					}
+					break
+				}
+			}
+			return s.openCardDiff(cur.Request.RequestID, cur.Request.SourceCardID, shortID, title, cur.Request.ProjectName)
+		}
 		var shortID int64
 		if cur.Request.Request != nil {
 			shortID = cur.Request.Request.ShortID

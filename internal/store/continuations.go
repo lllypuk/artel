@@ -32,15 +32,26 @@ type FollowUpParentMeta struct {
 	HasWS     bool
 }
 
+// RequestChainCardRef identifies one card of a task_result_v1 target request
+// for authoritative server-side diff resolution without pagination truncation.
+type RequestChainCardRef struct {
+	ID              string
+	ShortID         int64
+	DeliverableKind string
+}
+
 // RequestChainData bundles the durable continuation chain alongside repo
 // coordinates and per-node workspace bindings so app layers can compute live
 // Git diffs outside SQLite transactions.
 type RequestChainData struct {
-	Chain         domain.RequestChain
-	ProjectRoot   string
-	RepoCommonDir string
-	Workspaces    map[string]RequestWorkspace
-	TargetParent  *domain.ContinuationTeamSnapshot
+	Chain                 domain.RequestChain
+	ProjectRoot           string
+	RepoCommonDir         string
+	Workspaces            map[string]RequestWorkspace
+	TargetParent          *domain.ContinuationTeamSnapshot
+	TargetProtocolVersion string
+	TargetResultRevision  string
+	TargetCards           []RequestChainCardRef
 }
 
 func migrateContinuationsAndCleanupV40(ctx context.Context, tx *sql.Tx, version int) error {
@@ -754,9 +765,20 @@ func (s *Store) LoadRequestChainData(ctx context.Context, requestID string) (Req
 			ProjectID:       targetReq.ProjectID,
 			Nodes:           make([]domain.RequestChainNode, 0, len(nodeIDs)),
 		},
-		ProjectRoot:  projectRoot,
-		Workspaces:   make(map[string]RequestWorkspace, len(nodeIDs)),
-		TargetParent: targetTeam,
+		ProjectRoot:           projectRoot,
+		Workspaces:            make(map[string]RequestWorkspace, len(nodeIDs)),
+		TargetParent:          targetTeam,
+		TargetProtocolVersion: targetReq.ProtocolVersion,
+	}
+	if targetReq.Result != nil {
+		data.TargetResultRevision = targetReq.Result.Revision
+	}
+	if targetReq.UsesTaskResult() {
+		cards, err := loadRequestChainCardsTx(ctx, tx, targetReq.ID)
+		if err != nil {
+			return RequestChainData{}, err
+		}
+		data.TargetCards = cards
 	}
 
 	for _, id := range nodeIDs {
@@ -839,6 +861,52 @@ func loadChainNodeTx(ctx context.Context, tx *sql.Tx, id string) (domain.Request
 		node.LocalDiffRange = node.BaseRevision + ".." + node.HeadRevision
 	}
 	return node, ws, hasWS, repoCommonDir, nil
+}
+
+func loadRequestChainCardsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]RequestChainCardRef, error) {
+	hasNumbers, err := hasTable(ctx, tx, "request_numbers")
+	if err != nil {
+		return nil, err
+	}
+	hasCardNum := false
+	if hasNumbers {
+		hasCardNum, err = hasColumn(ctx, tx, "request_numbers", "card_id")
+		if err != nil {
+			return nil, err
+		}
+	}
+	query := `SELECT rc.id, rc.record, 0 FROM request_cards rc WHERE rc.request_id=? ORDER BY rc.rowid ASC, rc.id ASC`
+	if hasCardNum {
+		query = `SELECT rc.id, rc.record, coalesce(rn.short_id, 0)
+ FROM request_cards rc
+ LEFT JOIN request_numbers rn ON rn.card_id=rc.id
+ WHERE rc.request_id=?
+ ORDER BY coalesce(rn.short_id, 0) ASC, rc.rowid ASC, rc.id ASC`
+	}
+	rows, err := tx.QueryContext(ctx, query, requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []RequestChainCardRef
+	for rows.Next() {
+		var id string
+		var raw []byte
+		var shortID int64
+		if err := rows.Scan(&id, &raw, &shortID); err != nil {
+			return nil, err
+		}
+		var c domain.RequestCard
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, err
+		}
+		out = append(out, RequestChainCardRef{
+			ID:              id,
+			ShortID:         shortID,
+			DeliverableKind: c.Spec.EffectiveDeliverableKind(),
+		})
+	}
+	return out, rows.Err()
 }
 
 func loadChainNodeIDsTx(ctx context.Context, tx *sql.Tx, rootID string) ([]string, error) {

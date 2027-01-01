@@ -110,23 +110,33 @@ func printDiffText(out, errOut io.Writer, ref domain.RequestNumberLookup, patch 
 	if !patch.Available {
 		if isCardRef(ref) {
 			_, _ = fmt.Fprintf(errOut, "artel diff: патч для запроса %s (карточка #%d) недоступен (%s)\n", formatParentRequestLabel(ref), ref.ShortID, patch.UnavailableReason)
-			return 1
+		} else {
+			label := formatRefLabel(ref)
+			_, _ = fmt.Fprintf(errOut, "artel diff: патч для задачи %s недоступен (%s)\n", label, patch.UnavailableReason)
 		}
-		label := formatRefLabel(ref)
-		_, _ = fmt.Fprintf(errOut, "artel diff: патч для задачи %s недоступен (%s)\n", label, patch.UnavailableReason)
+		if patch.Note != "" {
+			_, _ = fmt.Fprintf(errOut, "Примечание: %s\n", patch.Note)
+		}
 		return 1
 	}
 	scopeTitle := "локальный diff задачи"
 	if patch.Scope == "chain" {
-		if patch.CardID != "" {
+		if isCardRef(ref) && patch.CardID != "" {
 			scopeTitle = "объединённый diff цепочки зависимостей задачи"
 		} else {
 			scopeTitle = "объединённый diff follow-up-цепочки"
 		}
 	}
-	if isCardRef(ref) {
+	switch {
+	case isCardRef(ref):
 		_, _ = fmt.Fprintf(out, "Карточка #%d (запрос %s) · %s · %s · файлов: %d\n", ref.ShortID, formatParentRequestLabel(ref), scopeTitle, patch.Range, patch.ChangedFiles)
-	} else {
+	case patch.CardID != "":
+		cardShort := patch.CardID
+		if len(cardShort) > 8 {
+			cardShort = cardShort[:8]
+		}
+		_, _ = fmt.Fprintf(out, "Задача %s (карточка %s) · %s · %s · файлов: %d\n", formatRefLabel(ref), cardShort, scopeTitle, patch.Range, patch.ChangedFiles)
+	default:
 		_, _ = fmt.Fprintf(out, "Задача %s · %s · %s · файлов: %d\n", formatRefLabel(ref), scopeTitle, patch.Range, patch.ChangedFiles)
 	}
 	if patch.Note != "" {

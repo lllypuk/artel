@@ -458,18 +458,25 @@ func (s *State) openKanbanTasks(projectID string) Action {
 	return t.fetchAction(s.KanbanTasksLimit)
 }
 
-func (s *State) openRequestFromKanbanTask(task store.KanbanTaskItem) Action {
+func (s *State) openRequestFromKanbanTask(task store.KanbanTaskItem, isTreeParent bool) Action {
 	if task.RequestID == "" {
 		return Action{Kind: ActionNone}
 	}
+	detail := &RequestDetail{
+		RequestID:      task.RequestID,
+		ProjectName:    task.ProjectName,
+		KnownState:     task.RequestState,
+		DeliveryStage:  task.DeliveryStage,
+		SourceProtocol: task.ProtocolVersion,
+	}
+	if !isTreeParent && task.CardID != nil && *task.CardID != "" {
+		detail.SourceCardID = *task.CardID
+		detail.SourceCardShortID = task.DisplayShortID()
+		detail.SourceCardTitle = task.Title
+	}
 	s.Views = append(s.Views, ViewFrame{
-		Kind: ViewRequest,
-		Request: &RequestDetail{
-			RequestID:     task.RequestID,
-			ProjectName:   task.ProjectName,
-			KnownState:    task.RequestState,
-			DeliveryStage: task.DeliveryStage,
-		},
+		Kind:    ViewRequest,
+		Request: detail,
 	})
 	return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: task.RequestID}
 }
@@ -529,8 +536,8 @@ func (s *State) handleKanbanTasksActionKey(t *KanbanTasksState, k Key) (Action, 
 		return Action{Kind: ActionNone}, true
 	case k.Code == KeyEnter:
 		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
-			if task, ok := t.selectedTaskForAction(); ok {
-				return s.openRequestFromKanbanTask(task), true
+			if task, isTreeParent, ok := t.selectedKanbanActionTarget(); ok {
+				return s.openRequestFromKanbanTask(task, isTreeParent), true
 			}
 		}
 		return Action{Kind: ActionNone}, true

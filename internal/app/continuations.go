@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
@@ -136,6 +138,9 @@ func (w *RequestWorkspaces) InspectRequestDiffPatch(
 		ProjectID: chain.ProjectID,
 		Scope:     scope,
 	}
+	if domain.ProtocolUsesTaskResult(data.TargetProtocolVersion) && data.TargetResultRevision == "" {
+		return w.inspectTaskResultRequestDiffPatch(ctx, data, requestID, scope)
+	}
 	baseRev, targetHead, reason := w.resolveDiffTargetRevisions(ctx, data, requestID, scope)
 	if reason != "" {
 		out.UnavailableReason = reason
@@ -160,6 +165,130 @@ func (w *RequestWorkspaces) InspectRequestDiffPatch(
 	return patch, nil
 }
 
+func selectTaskResultSingleGitCard(data store.RequestChainData, requestID string) (cardID, rootBase, unavailableReason, note string) {
+	chain := data.Chain
+	var targetState string
+	if len(chain.Nodes) > 0 {
+		rootBase = chain.Nodes[0].BaseRevision
+	}
+	for _, n := range chain.Nodes {
+		if n.RequestID == requestID {
+			targetState = n.State
+			break
+		}
+	}
+	if targetState == domain.RequestClosedExternal || targetState == domain.RequestPlanRejected {
+		return "", rootBase, "no_result_revision", ""
+	}
+	if len(data.TargetCards) == 0 {
+		return "", rootBase, "revisions_unavailable", "В task_result_v1 изменения появляются в изолированных ветках карточек после декомпозиции."
+	}
+	var gitCards []store.RequestChainCardRef
+	for _, c := range data.TargetCards {
+		if c.DeliverableKind == "" || c.DeliverableKind == domain.DeliverableKindGit {
+			gitCards = append(gitCards, c)
+		}
+	}
+	switch len(gitCards) {
+	case 0:
+		return "", rootBase, "artifact_deliverable", "В этом task_result_v1-запросе только artifact-карточки без Git-diff; результаты доступны в card-results."
+	case 1:
+		return gitCards[0].ID, rootBase, "", ""
+	default:
+		return "", rootBase, "task_result_select_card", fmt.Sprintf("В task_result_v1 изменения изолированы по карточкам (%s) — откройте diff конкретной карточки с Канбана или командой artel diff <N>.", formatChainCardRefs(gitCards))
+	}
+}
+
+func (w *RequestWorkspaces) inspectTaskResultRequestDiffPatch(
+	ctx context.Context,
+	data store.RequestChainData,
+	requestID, scope string,
+) (domain.RequestDiffPatch, error) {
+	chain := data.Chain
+	out := domain.RequestDiffPatch{
+		RequestID: requestID,
+		ProjectID: chain.ProjectID,
+		Scope:     scope,
+	}
+	cardID, rootBase, reason, note := selectTaskResultSingleGitCard(data, requestID)
+	if reason != "" {
+		out.UnavailableReason = reason
+		out.Note = note
+		return out, nil
+	}
+	cardData, err := w.store.LoadCardDiffData(ctx, requestID, cardID)
+	if err != nil {
+		return domain.RequestDiffPatch{}, err
+	}
+	baseRev, headRev, resultVer, reason := w.resolveCardDiffRevisions(ctx, cardData, "task")
+	if reason != "" {
+		out.CardID = cardID
+		out.ResultVersion = resultVer
+		out.UnavailableReason = reason
+		return out, nil
+	}
+	if scope == "chain" {
+		if rootBase != "" {
+			baseRev = rootBase
+		} else if cardData.RequestBaseRevision != "" {
+			baseRev = cardData.RequestBaseRevision
+		}
+	}
+	projectRoot := firstNonEmpty(cardData.ProjectRoot, data.ProjectRoot)
+	repoCommonDir := firstNonEmpty(cardData.RepoCommonDir, data.RepoCommonDir)
+	if projectRoot == "" {
+		out.CardID = cardID
+		out.ResultVersion = resultVer
+		out.UnavailableReason = "invalid_repository"
+		return out, nil
+	}
+	unlock, lockErr := w.lockPath(ctx, projectRoot)
+	if lockErr != nil {
+		return domain.RequestDiffPatch{}, lockErr
+	}
+	defer unlock()
+	patch := w.currentManager().InspectRevisionRangePatch(ctx, projectRoot, repoCommonDir, baseRev, headRev, 0)
+	patch.RequestID = requestID
+	patch.CardID = cardID
+	patch.ResultVersion = resultVer
+	patch.ProjectID = chain.ProjectID
+	patch.Scope = scope
+	if scope == "chain" && len(chain.Nodes) > 1 {
+		patch.Note = "Объединённый diff всей follow-up-цепочки от базового коммита корня до результата."
+	}
+	return patch, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func formatChainCardRefs(cards []store.RequestChainCardRef) string {
+	parts := make([]string, 0, len(cards))
+	for _, c := range cards {
+		if c.ShortID > 0 {
+			parts = append(parts, fmt.Sprintf("#%d", c.ShortID))
+			continue
+		}
+		if len(c.ID) >= 8 {
+			parts = append(parts, c.ID[:8])
+		} else {
+			parts = append(parts, c.ID)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func isLiveReworkCardDiff(data store.CardDiffData) bool {
+	if data.CardWorkspace == nil || data.CardWorkspace.State != store.RequestWorkspaceReady {
+		return false
+	}
+	return data.Card.State == "development" || data.Card.ReviewStatus == domain.CardReviewStatusReworkRequested
+}
+
 func (w *RequestWorkspaces) resolveCardDiffRevisions(ctx context.Context, data store.CardDiffData, scope string) (baseRev, headRev string, resultVer int64, unavailableReason string) {
 	if data.Card.Spec != nil && data.Card.Spec.EffectiveDeliverableKind() == domain.DeliverableKindArtifact {
 		return "", "", 0, "artifact_deliverable"
@@ -169,15 +298,17 @@ func (w *RequestWorkspaces) resolveCardDiffRevisions(ctx context.Context, data s
 		baseRev = data.AcceptedResult.BaseRevision
 		headRev = data.AcceptedResult.HeadRevision
 		resultVer = data.AcceptedResult.ResultVersion
+	case isLiveReworkCardDiff(data):
+		baseRev, headRev, resultVer, unavailableReason = w.resolveLiveReworkCardDiffRevisions(ctx, data)
+		if unavailableReason != "" {
+			return "", "", resultVer, unavailableReason
+		}
 	case data.LatestResult != nil && data.LatestResult.HeadRevision != "":
 		baseRev = data.LatestResult.BaseRevision
 		headRev = data.LatestResult.HeadRevision
 		resultVer = data.LatestResult.ResultVersion
 	case data.CardWorkspace != nil && data.CardWorkspace.State == store.RequestWorkspaceReady:
-		baseRev = data.CardWorkspace.BaseRevision
-		if verified, vErr := w.currentManager().Verify(ctx, *data.CardWorkspace); vErr == nil && verified.HeadRevision != "" && verified.HeadRevision != baseRev {
-			headRev = verified.HeadRevision
-		}
+		baseRev, headRev = w.resolveReadyCardWorkspaceRevisions(ctx, data)
 	case data.Card.Revision != "":
 		baseRev = data.RequestBaseRevision
 		headRev = data.Card.Revision
@@ -189,6 +320,44 @@ func (w *RequestWorkspaces) resolveCardDiffRevisions(ctx context.Context, data s
 		return "", "", resultVer, "revisions_unavailable"
 	}
 	return baseRev, headRev, resultVer, ""
+}
+
+func (w *RequestWorkspaces) resolveReadyCardWorkspaceRevisions(ctx context.Context, data store.CardDiffData) (baseRev, headRev string) {
+	cws := *data.CardWorkspace
+	baseRev = cws.BaseRevision
+	if verified, vErr := w.currentManager().Verify(ctx, cws); vErr == nil && verified.HeadRevision != "" {
+		baseRev = w.effectiveLiveCardBase(ctx, data, verified.HeadRevision, baseRev)
+		if verified.HeadRevision != baseRev {
+			headRev = verified.HeadRevision
+		}
+	}
+	return baseRev, headRev
+}
+
+func (w *RequestWorkspaces) resolveLiveReworkCardDiffRevisions(ctx context.Context, data store.CardDiffData) (baseRev, headRev string, resultVer int64, unavailableReason string) {
+	baseRev = data.CardWorkspace.BaseRevision
+	verified, vErr := w.currentManager().Verify(ctx, *data.CardWorkspace)
+	if vErr != nil {
+		return "", "", 0, mapActivityUnavailableReason(vErr)
+	}
+	baseRev = w.effectiveLiveCardBase(ctx, data, verified.HeadRevision, baseRev)
+	if verified.HeadRevision == "" || verified.HeadRevision == baseRev {
+		return baseRev, "", 0, "revisions_unavailable"
+	}
+	if data.LatestResult != nil && data.LatestResult.HeadRevision == verified.HeadRevision && data.LatestResult.BaseRevision == baseRev {
+		return data.LatestResult.BaseRevision, data.LatestResult.HeadRevision, data.LatestResult.ResultVersion, ""
+	}
+	return baseRev, verified.HeadRevision, 0, ""
+}
+
+func (w *RequestWorkspaces) effectiveLiveCardBase(ctx context.Context, data store.CardDiffData, headRev, baseRev string) string {
+	if data.CardWorkspace == nil || data.AcceptedGitDepBase == "" || data.AcceptedGitDepBase == baseRev || headRev == "" {
+		return baseRev
+	}
+	if w.currentManager().ValidateCardDependenciesAncestry(ctx, *data.CardWorkspace, headRev, []string{data.AcceptedGitDepBase}) == nil {
+		return data.AcceptedGitDepBase
+	}
+	return baseRev
 }
 
 // InspectCardDiffPatch returns a bounded, read-only unified patch for a single

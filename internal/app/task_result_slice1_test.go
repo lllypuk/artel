@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -303,13 +304,162 @@ func TestTaskResultV1ResubmitRejectsStaleDependencyAncestryAndSucceedsAfterMerge
 		State: "review", ExpectedVersion: cardC.Version, ReviewAction: domain.CardReviewActionResubmit, Revision: staleShaC,
 	}, "conflict")
 
-	// Merge shaB2 into C's worktree and commit C@v2 -> resubmit and accept succeed, and task diff is strictly shaB2..shaC2!
+	// Merge shaB2 into C's worktree and commit C@v2 -> BEFORE resubmit, live card diff must
+	// already use updated dependency base shaB2 (task excludes b.txt; chain includes b.txt + c.txt)!
 	runActivityAppGit(t, wsC.WorktreePath, "merge", "--no-edit", shaB2)
 	shaC2 := commitWorktreeFile(t, wsC.WorktreePath, "c.txt", "c v2 on B v2\n", "C v2 incorporating B v2")
+	assertCardPatchFiles(t, ws, req.ID, cardC.ID, "task", []string{"c.txt"}, []string{"b.txt"})
+	assertCardPatchFiles(t, ws, req.ID, cardC.ID, "chain", []string{"b.txt", "c.txt"}, nil)
 	cardC = mustWorkspaceMove(t, ws, req.ID, cardC.ID, cardC.ID, store.RequestInput{State: "review", ExpectedVersion: cardC.Version, ReviewAction: domain.CardReviewActionResubmit, Revision: shaC2})
 	cardC = mustWorkspaceMove(t, ws, req.ID, domain.Coordinator, cardC.ID, store.RequestInput{State: "review", ExpectedVersion: cardC.Version, ReviewAction: domain.CardReviewActionAccept, Reason: "accept C v2"})
 	if cardC.State != "done" || cardC.ResultState == nil || cardC.ResultState.AcceptedResultVersion != 2 {
 		t.Fatalf("expected C done v2, got %+v", cardC)
 	}
 	assertCardPatchFiles(t, ws, req.ID, cardC.ID, "task", []string{"c.txt"}, []string{"b.txt"})
+}
+
+func assertDiffUnavailableWithNote(t *testing.T, patch domain.RequestDiffPatch, err error, wantReason string, wantNoteParts ...string) {
+	t.Helper()
+	if err != nil || patch.Available || patch.UnavailableReason != wantReason {
+		t.Fatalf("expected unavailable diff (%s), got patch=%+v err=%v", wantReason, patch, err)
+	}
+	for _, part := range wantNoteParts {
+		if !strings.Contains(patch.Note, part) {
+			t.Fatalf("expected diff note to contain %q, got %q", part, patch.Note)
+		}
+	}
+}
+
+func assertFilesSnapshot(t *testing.T, snap app.RequestWorkspaceFilesSnapshot, err error, wantAvail, wantIncomplete bool, wantHead string, wantFiles ...string) {
+	t.Helper()
+	if err != nil || snap.Available != wantAvail || snap.Incomplete != wantIncomplete || snap.HeadRevision != wantHead {
+		t.Fatalf("unexpected files snapshot (want avail=%v inc=%v head=%q): snap=%+v err=%v", wantAvail, wantIncomplete, wantHead, snap, err)
+	}
+	if len(snap.Files) != len(wantFiles) {
+		t.Fatalf("unexpected files list: got %v want %v", snap.Files, wantFiles)
+	}
+	for i, w := range wantFiles {
+		if snap.Files[i] != w {
+			t.Fatalf("unexpected files list: got %v want %v", snap.Files, wantFiles)
+		}
+	}
+}
+
+// Observable failure: in task_result_v1, the coordinator request branch stays
+// at base while developer commits live in isolated card worktrees.
+// InspectRequestDiffPatch must delegate single-Git-card requests to that card
+// (matching InspectCardDiffPatch), reflect live rework commits before resubmit,
+// and refuse multi-card requests with task_result_select_card + card #N note.
+func TestTaskResultV1RequestDiffDelegationLiveReworkAndMultiCardGuard(t *testing.T) {
+	ctx := t.Context()
+	s, ws, _, req, baseSHA := createTaskResultRequestEnv(t, "Request diff delegation and live rework")
+
+	preCard, err := ws.InspectRequestDiffPatch(ctx, req.ID, "local")
+	assertDiffUnavailableWithNote(t, preCard, err, "revisions_unavailable", "task_result_v1")
+
+	cardA := mustAddSlice1Card(t, ws, req.ID, "Card A")
+	cardA = mustWorkspaceMove(t, ws, req.ID, cardA.ID, cardA.ID, store.RequestInput{State: "development", ExpectedVersion: 1})
+	wsA := mustCardWorkspace(t, s, cardA.ID, baseSHA)
+	shaA1 := commitWorktreeFile(t, wsA.WorktreePath, "fix_a.txt", "fix A v1\n", "A v1")
+	cardA = mustWorkspaceMove(t, ws, req.ID, cardA.ID, cardA.ID, store.RequestInput{State: "review", ExpectedVersion: cardA.Version, Revision: shaA1})
+
+	reqDiff, err := ws.InspectRequestDiffPatch(ctx, req.ID, "local")
+	cardDiff, err2 := ws.InspectCardDiffPatch(ctx, req.ID, cardA.ID, "task")
+	if err != nil || err2 != nil || !reqDiff.Available || reqDiff.CardID != cardA.ID || reqDiff.Scope != "local" {
+		t.Fatalf("single-card request diff failed: reqDiff=%+v cardDiff=%+v err=%v/%v", reqDiff, cardDiff, err, err2)
+	}
+	if reqDiff.Range != cardDiff.Range || reqDiff.ChangedFiles != cardDiff.ChangedFiles || !strings.Contains(reqDiff.Patch, "fix_a.txt") {
+		t.Fatalf("single-card request diff content mismatch: reqDiff=%+v cardDiff=%+v", reqDiff, cardDiff)
+	}
+
+	cardA = mustWorkspaceMove(t, ws, req.ID, domain.Coordinator, cardA.ID, store.RequestInput{
+		State: "review", ExpectedVersion: cardA.Version, ReviewAction: domain.CardReviewActionRework, Reason: "add v2 file",
+	})
+	shaA2 := commitWorktreeFile(t, wsA.WorktreePath, "fix_a_v2.txt", "fix A v2 live\n", "A v2 live rework")
+	liveDiff, err := ws.InspectCardDiffPatch(ctx, req.ID, cardA.ID, "task")
+	if err != nil || !liveDiff.Available || liveDiff.HeadRevision != shaA2 || liveDiff.ResultVersion != 0 || !strings.Contains(liveDiff.Patch, "fix_a_v2.txt") {
+		t.Fatalf("expected live rework card diff at %s (result_version=0), got patch=%+v err=%v", shaA2, liveDiff, err)
+	}
+
+	cardD := mustAddSlice1Card(t, ws, req.ID, "Card D")
+	multiDiff, err := ws.InspectRequestDiffPatch(ctx, req.ID, "local")
+	assertDiffUnavailableWithNote(t, multiDiff, err, "task_result_select_card", fmt.Sprintf("#%d", cardA.ShortID), fmt.Sprintf("#%d", cardD.ShortID))
+
+	// Corrupting the live rework card worktree MUST fail closed (never silently fall back to historical v1).
+	if err := os.RemoveAll(wsA.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	brokenLive, err := ws.InspectCardDiffPatch(ctx, req.ID, cardA.ID, "task")
+	if err != nil || brokenLive.Available || brokenLive.UnavailableReason != "workspace_invalid" {
+		t.Fatalf("expected broken live rework worktree to fail closed with workspace_invalid, got patch=%+v err=%v", brokenLive, err)
+	}
+}
+
+// Observable failure: ObserveRequestFiles on an active task_result_v1 request
+// previously inspected only the clean coordinator worktree and reported zero
+// changed files. It must observe ready card workspaces, aggregate changed paths
+// across cards, and never mask a broken card worktree as "no changes".
+func TestTaskResultV1ObserveRequestFilesAggregatesCardWorkspaces(t *testing.T) {
+	ctx := t.Context()
+	s, ws, proj, req, baseSHA := createTaskResultRequestEnv(t, "ObserveRequestFiles card workspaces")
+
+	cardA := mustAddSlice1Card(t, ws, req.ID, "Card A")
+	cardA = mustWorkspaceMove(t, ws, req.ID, cardA.ID, cardA.ID, store.RequestInput{State: "development", ExpectedVersion: 1})
+	wsA := mustCardWorkspace(t, s, cardA.ID, baseSHA)
+	shaA := commitWorktreeFile(t, wsA.WorktreePath, "alpha.go", "package a\n", "alpha")
+
+	snap1, err := ws.ObserveRequestFiles(ctx, req.ID)
+	assertFilesSnapshot(t, snap1, err, true, false, shaA, "alpha.go")
+	if snap1.BaseRevision != baseSHA {
+		t.Fatalf("expected BaseRevision=%s, got %s", baseSHA, snap1.BaseRevision)
+	}
+
+	// Second active task_result_v1 request in the same Git repo modifying alpha.go in its card worktree
+	// (both coordinator branches clean) MUST appear in SharedFiles!
+	req2Res, err := ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "Sibling task_result request", ProtocolVersion: domain.RequestProtocolTaskResult,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req2 domain.Request
+	if err := json.Unmarshal(req2Res.Body, &req2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.MutateRequest(ctx, store.RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: req2.ID}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	sibCard := mustAddSlice1Card(t, ws, req2.ID, "Sibling Card")
+	sibCard = mustWorkspaceMove(t, ws, req2.ID, sibCard.ID, sibCard.ID, store.RequestInput{State: "development", ExpectedVersion: 1})
+	sibWS := mustCardWorkspace(t, s, sibCard.ID, baseSHA)
+	_ = commitWorktreeFile(t, sibWS.WorktreePath, "alpha.go", "package a // sibling\n", "sibling alpha")
+
+	snapShared, err := ws.ObserveRequestFiles(ctx, req.ID)
+	assertFilesSnapshot(t, snapShared, err, true, false, shaA, "alpha.go")
+	if len(snapShared.SharedFiles) != 1 || snapShared.SharedFiles[0].RequestID != req2.ID ||
+		len(snapShared.SharedFiles[0].Files) != 1 || snapShared.SharedFiles[0].Files[0] != "alpha.go" {
+		t.Fatalf("expected SharedFiles overlap on alpha.go with sibling task_result_v1 request %s, got %+v", req2.ID, snapShared.SharedFiles)
+	}
+
+	cardB := mustAddSlice1Card(t, ws, req.ID, "Card B")
+	cardB = mustWorkspaceMove(t, ws, req.ID, cardB.ID, cardB.ID, store.RequestInput{State: "development", ExpectedVersion: 1})
+	wsB := mustCardWorkspace(t, s, cardB.ID, baseSHA)
+	_ = commitWorktreeFile(t, wsB.WorktreePath, "beta.go", "package b\n", "beta")
+
+	snap2, err := ws.ObserveRequestFiles(ctx, req.ID)
+	assertFilesSnapshot(t, snap2, err, true, false, "", "alpha.go", "beta.go")
+
+	if err := os.RemoveAll(wsB.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	snapPartial, err := ws.ObserveRequestFiles(ctx, req.ID)
+	assertFilesSnapshot(t, snapPartial, err, true, true, "", "alpha.go")
+
+	if err := os.RemoveAll(wsA.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	snapFailed, err := ws.ObserveRequestFiles(ctx, req.ID)
+	if err != nil || snapFailed.Available || snapFailed.UnavailableReason == "" {
+		t.Fatalf("expected all card workspace failures to return Available=false, got snap=%+v err=%v", snapFailed, err)
+	}
 }

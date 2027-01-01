@@ -59,7 +59,7 @@ func TestKanbanShortIDDeliveryStageAndUnfrozenDoneTransition(t *testing.T) {
 	// Open ViewRequest for #11 (currently local), then simulate post-done delivery
 	// arriving directly via GET /acp/v1/requests/{id} meta poll (ApplyRequestDetailMeta)
 	// WITHOUT requiring any Kanban poll -> ViewRequest updates to Поставлено without restart!
-	_ = s.openRequestFromKanbanTask(kt.Tasks[0])
+	_ = s.openRequestFromKanbanTask(kt.Tasks[0], false)
 	s.ApplyRequestDetail(RequestDetail{
 		RequestID: kanbanReq1, ProjectName: "Alpha", Loaded: true,
 		Request: &domain.Request{

@@ -202,17 +202,19 @@ func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (Re
 // ActiveSiblingWorkspace summarizes another active in_progress request sharing
 // the same Git repository common directory in a non-archived project.
 type ActiveSiblingWorkspace struct {
-	RequestID   string
-	ProjectID   string
-	ProjectName string
-	RequestGoal string
-	ProjectRoot string
-	Workspace   RequestWorkspace
+	RequestID       string
+	ProtocolVersion string
+	ProjectID       string
+	ProjectName     string
+	RequestGoal     string
+	ProjectRoot     string
+	Workspace       RequestWorkspace
+	HasWorkspace    bool
 }
 
 // ListActiveSiblingWorkspaces returns up to limit active in_progress requests
-// with ready workspaces in the same Git repository (excluding excludeRequestID),
-// ordered deterministically by request creation rowid and request_id.
+// with ready request or card workspaces in the same Git repository (excluding
+// excludeRequestID), ordered deterministically by request creation rowid and request_id.
 func (s *Store) ListActiveSiblingWorkspaces(ctx context.Context, repoCommonDir, excludeRequestID string, limit int) ([]ActiveSiblingWorkspace, bool, error) {
 	if !validWorkspacePath(repoCommonDir) || !observerUUID(excludeRequestID) {
 		return nil, false, domain.Invalid("canonical repository path and request UUID required")
@@ -225,16 +227,43 @@ func (s *Store) ListActiveSiblingWorkspaces(ctx context.Context, repoCommonDir, 
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT rw.request_id, wr.project_id, coalesce(json_extract(p.record,'$.name'),''), p.root_path, coalesce(json_extract(wr.record,'$.goal'),''),
- rw.project_root, rw.repo_common_dir, rw.base_revision, rw.branch, rw.worktree_path, rw.state, rw.created_at, rw.ready_at,
- rw.worktree_dev, rw.worktree_ino, rw.git_file_dev, rw.git_file_ino, rw.admin_git_dir, rw.admin_marker
- FROM request_workspaces rw
- JOIN work_requests wr ON wr.id = rw.request_id
+	hasCardWS, err := hasTable(ctx, tx, "card_workspaces")
+	if err != nil {
+		return nil, false, err
+	}
+	query := `SELECT wr.id, coalesce(json_extract(wr.record,'$.protocol_version'),''),
+ wr.project_id, coalesce(json_extract(p.record,'$.name'),''), p.root_path, coalesce(json_extract(wr.record,'$.goal'),''),
+ rw.request_id IS NOT NULL,
+ coalesce(rw.project_root,''), coalesce(rw.repo_common_dir,''), coalesce(rw.base_revision,''),
+ coalesce(rw.branch,''), coalesce(rw.worktree_path,''), coalesce(rw.state,''), coalesce(rw.created_at,''),
+ rw.ready_at, rw.worktree_dev, rw.worktree_ino, rw.git_file_dev, rw.git_file_ino, rw.admin_git_dir, rw.admin_marker
+ FROM work_requests wr
  JOIN projects p ON p.id = wr.project_id
- WHERE rw.repo_common_dir = ? AND rw.state = ? AND rw.request_id != ?
-   AND json_extract(wr.record,'$.state') = 'in_progress' AND p.archived = 0
- ORDER BY wr.rowid ASC, rw.request_id ASC
- LIMIT ?`, repoCommonDir, RequestWorkspaceReady, excludeRequestID, limit+1)
+ LEFT JOIN request_workspaces rw ON rw.request_id = wr.id AND rw.repo_common_dir = ? AND rw.state = ?
+ WHERE wr.id != ? AND json_extract(wr.record,'$.state') = 'in_progress' AND p.archived = 0
+   AND rw.request_id IS NOT NULL
+ ORDER BY wr.rowid ASC, wr.id ASC
+ LIMIT ?`
+	args := []any{repoCommonDir, RequestWorkspaceReady, excludeRequestID, limit + 1}
+	if hasCardWS {
+		query = `SELECT wr.id, coalesce(json_extract(wr.record,'$.protocol_version'),''),
+ wr.project_id, coalesce(json_extract(p.record,'$.name'),''), p.root_path, coalesce(json_extract(wr.record,'$.goal'),''),
+ rw.request_id IS NOT NULL,
+ coalesce(rw.project_root,''), coalesce(rw.repo_common_dir,''), coalesce(rw.base_revision,''),
+ coalesce(rw.branch,''), coalesce(rw.worktree_path,''), coalesce(rw.state,''), coalesce(rw.created_at,''),
+ rw.ready_at, rw.worktree_dev, rw.worktree_ino, rw.git_file_dev, rw.git_file_ino, rw.admin_git_dir, rw.admin_marker
+ FROM work_requests wr
+ JOIN projects p ON p.id = wr.project_id
+ LEFT JOIN request_workspaces rw ON rw.request_id = wr.id AND rw.repo_common_dir = ? AND rw.state = ?
+ WHERE wr.id != ? AND json_extract(wr.record,'$.state') = 'in_progress' AND p.archived = 0
+   AND (rw.request_id IS NOT NULL OR EXISTS (
+     SELECT 1 FROM card_workspaces cw WHERE cw.request_id = wr.id AND cw.repo_common_dir = ? AND cw.state = ?
+   ))
+ ORDER BY wr.rowid ASC, wr.id ASC
+ LIMIT ?`
+		args = []any{repoCommonDir, RequestWorkspaceReady, excludeRequestID, repoCommonDir, RequestWorkspaceReady, limit + 1}
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -249,7 +278,9 @@ func (s *Store) ListActiveSiblingWorkspaces(ctx context.Context, repoCommonDir, 
 		var peer ActiveSiblingWorkspace
 		var readyAt, wtDev, wtIno, gfDev, gfIno, adminDir, adminMarker sql.NullString
 		if err := rows.Scan(
-			&peer.RequestID, &peer.ProjectID, &peer.ProjectName, &peer.ProjectRoot, &peer.RequestGoal,
+			&peer.RequestID, &peer.ProtocolVersion,
+			&peer.ProjectID, &peer.ProjectName, &peer.ProjectRoot, &peer.RequestGoal,
+			&peer.HasWorkspace,
 			&peer.Workspace.ProjectRoot, &peer.Workspace.RepoCommonDir, &peer.Workspace.BaseRevision,
 			&peer.Workspace.Branch, &peer.Workspace.WorktreePath, &peer.Workspace.State,
 			&peer.Workspace.CreatedAt, &readyAt,
@@ -257,17 +288,19 @@ func (s *Store) ListActiveSiblingWorkspaces(ctx context.Context, repoCommonDir, 
 		); err != nil {
 			return nil, false, err
 		}
-		peer.Workspace.RequestID = peer.RequestID
-		if readyAt.Valid {
-			peer.Workspace.ReadyAt = readyAt.String
-		}
-		peer.Workspace.Identity = RequestWorkspaceIdentity{
-			WorktreeDev: wtDev.String,
-			WorktreeIno: wtIno.String,
-			GitFileDev:  gfDev.String,
-			GitFileIno:  gfIno.String,
-			AdminGitDir: adminDir.String,
-			AdminMarker: adminMarker.String,
+		if peer.HasWorkspace {
+			peer.Workspace.RequestID = peer.RequestID
+			if readyAt.Valid {
+				peer.Workspace.ReadyAt = readyAt.String
+			}
+			peer.Workspace.Identity = RequestWorkspaceIdentity{
+				WorktreeDev: wtDev.String,
+				WorktreeIno: wtIno.String,
+				GitFileDev:  gfDev.String,
+				GitFileIno:  gfIno.String,
+				AdminGitDir: adminDir.String,
+				AdminMarker: adminMarker.String,
+			}
 		}
 		peers = append(peers, peer)
 	}

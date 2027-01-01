@@ -189,3 +189,57 @@ func TestArtelDiffAndAcceptTaskResultV1IndependentDeliverables(t *testing.T) {
 		t.Fatalf("expected per-task accept hints for #%s and #%s, rc=%d err=%q", numA, numD, rc, errOut.String())
 	}
 }
+
+// Observable failure: running `artel diff #<request>` on an in_progress
+// task_result_v1 request previously inspected the clean coordinator worktree
+// and printed base..base · файлов: 0. With 1 Git card it must show that card's
+// diff; with 2 Git cards it must refuse cleanly and list both card #N numbers.
+func TestArtelDiffTaskResultRequestSingleAndMultiCard(t *testing.T) {
+	env := setupSlice1CLIEnv(t)
+	numReq := strconv.FormatInt(env.req.ShortID, 10)
+
+	cardA, shaA := env.addAndCommitCard(t, "Single Task A", "single_a.txt", "hello single A\n")
+	cardA = env.move(t, cardA.ID, cardA.ID, store.RequestInput{State: "review", ExpectedVersion: cardA.Version, Revision: shaA})
+	numA := strconv.FormatInt(cardA.ShortID, 10)
+
+	var out, errOut bytes.Buffer
+	if rc := diffCmd([]string{"--token-file", env.tokFile, "#" + numReq}, &out, &errOut); rc != 0 ||
+		!strings.Contains(out.String(), "single_a.txt") {
+		t.Fatalf("expected single-card task_result_v1 request diff #%s to show single_a.txt, rc=%d out=%q err=%q", numReq, rc, out.String(), errOut.String())
+	}
+	// Request-level --chain label must stay follow-up chain even when server delegates to the single card;
+	// card-level --chain label must stay dependency chain.
+	out.Reset()
+	errOut.Reset()
+	if rc := diffCmd([]string{"--token-file", env.tokFile, "--chain", "#" + numReq}, &out, &errOut); rc != 0 ||
+		!strings.Contains(out.String(), "объединённый diff follow-up-цепочки") {
+		t.Fatalf("expected request --chain label on #%s, rc=%d out=%q err=%q", numReq, rc, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := diffCmd([]string{"--token-file", env.tokFile, "--chain", "#" + numA}, &out, &errOut); rc != 0 ||
+		!strings.Contains(out.String(), "объединённый diff цепочки зависимостей задачи") {
+		t.Fatalf("expected card --chain label on #%s, rc=%d out=%q err=%q", numA, rc, out.String(), errOut.String())
+	}
+	// Legacy review_flow_v1 card ref with --chain returns request diff (CardID=="") -> follow-up chain label!
+	out.Reset()
+	errOut.Reset()
+	if rc := printDiffText(&out, &errOut, domain.RequestNumberLookup{
+		ShortID: 12, Kind: "card", RequestID: env.req.ID, RequestShortID: 10, CardID: cardA.ID,
+	}, domain.RequestDiffPatch{
+		RequestID: env.req.ID, Scope: "chain", Range: "base..head", Available: true, ChangedFiles: 1, Patch: "+ok",
+	}); rc != 0 || !strings.Contains(out.String(), "объединённый diff follow-up-цепочки") {
+		t.Fatalf("expected legacy card --chain label to stay follow-up chain, rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+	}
+
+	cardD, _ := env.addAndCommitCard(t, "Second Task D", "second_d.txt", "hello D\n")
+	numD := strconv.FormatInt(cardD.ShortID, 10)
+
+	out.Reset()
+	errOut.Reset()
+	if rc := diffCmd([]string{"--token-file", env.tokFile, "#" + numReq}, &out, &errOut); rc == 0 ||
+		!strings.Contains(errOut.String(), "task_result_select_card") ||
+		!strings.Contains(errOut.String(), "#"+numA) || !strings.Contains(errOut.String(), "#"+numD) {
+		t.Fatalf("expected multi-card task_result_v1 request diff #%s to list #%s and #%s, rc=%d out=%q err=%q", numReq, numA, numD, rc, out.String(), errOut.String())
+	}
+}

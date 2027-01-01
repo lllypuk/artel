@@ -87,7 +87,7 @@ func TestKanbanUniqueCardShortIDsPreviewTreeDiffAndRequestDetails(t *testing.T) 
 	}
 
 	// 4. Request detail view shows parent #27 in header and card #28/#29 in cards list.
-	_ = s.openRequestFromKanbanTask(kt.Tasks[0])
+	_ = s.openRequestFromKanbanTask(kt.Tasks[0], false)
 	s.ApplyRequestDetail(RequestDetail{
 		RequestID: kanbanReq1, ProjectName: "Alpha", Loaded: true,
 		Request: &domain.Request{

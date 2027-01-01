@@ -167,20 +167,34 @@ func unavailableRequestFilesSnapshot(now time.Time, projectID, requestID, reason
 	}
 }
 
-func (w *RequestWorkspaces) loadActiveWorkspaceBinding(ctx context.Context, requestID string) (activeWorkspaceBinding, string, error) {
+func (w *RequestWorkspaces) loadActiveRequestProject(ctx context.Context, requestID string) (domain.Request, domain.Project, string, error) {
 	val, err := w.store.ReadRequest(ctx, store.RequestTarget{
 		Actor:     domain.RequestOwner,
 		Action:    "show",
 		RequestID: requestID,
 	}, store.RequestQuery{})
 	if err != nil {
-		return activeWorkspaceBinding{}, "", err
+		return domain.Request{}, domain.Project{}, "", err
 	}
 	req, ok := val.(domain.Request)
 	if !ok {
-		return activeWorkspaceBinding{}, "", errors.New("unexpected request record")
+		return domain.Request{}, domain.Project{}, "", errors.New("unexpected request record")
 	}
 	proj, projFound, err := w.store.Project(ctx, req.ProjectID)
+	if err != nil {
+		return domain.Request{}, domain.Project{}, "", err
+	}
+	if !projFound || proj.Archived {
+		return req, proj, "project_archived", nil
+	}
+	if req.State != "in_progress" {
+		return req, proj, "request_not_active", nil
+	}
+	return req, proj, "", nil
+}
+
+func (w *RequestWorkspaces) loadActiveWorkspaceBinding(ctx context.Context, requestID string) (activeWorkspaceBinding, string, error) {
+	req, proj, reason, err := w.loadActiveRequestProject(ctx, requestID)
 	if err != nil {
 		return activeWorkspaceBinding{}, "", err
 	}
@@ -189,11 +203,8 @@ func (w *RequestWorkspaces) loadActiveWorkspaceBinding(ctx context.Context, requ
 		return activeWorkspaceBinding{}, "", err
 	}
 	out := activeWorkspaceBinding{req: req, proj: proj, ws: ws, hasWS: hasWS}
-	if !projFound || proj.Archived {
-		return out, "project_archived", nil
-	}
-	if req.State != "in_progress" {
-		return out, "request_not_active", nil
+	if reason != "" {
+		return out, reason, nil
 	}
 	if !hasWS || ws.State != store.RequestWorkspaceReady {
 		return out, "workspace_not_ready", nil
@@ -202,6 +213,20 @@ func (w *RequestWorkspaces) loadActiveWorkspaceBinding(ctx context.Context, requ
 		return out, "binding_changed", nil
 	}
 	return out, "", nil
+}
+
+func (w *RequestWorkspaces) loadReadyCardWorkspaces(ctx context.Context, requestID string) ([]store.RequestWorkspace, error) {
+	all, err := w.store.ListCardWorkspaces(ctx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	ready := make([]store.RequestWorkspace, 0, len(all))
+	for _, ws := range all {
+		if ws.State == store.RequestWorkspaceReady {
+			ready = append(ready, ws)
+		}
+	}
+	return ready, nil
 }
 
 func mapActivityUnavailableReason(err error) string {
@@ -245,6 +270,22 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 	opts worktree.ActivityOptions,
 ) (RequestWorkspaceFilesSnapshot, error) {
 	now := time.Now().UTC()
+	req, proj, reqReason, err := w.loadActiveRequestProject(ctx, requestID)
+	if err != nil {
+		return RequestWorkspaceFilesSnapshot{}, err
+	}
+	if reqReason != "" {
+		return unavailableRequestFilesSnapshot(now, req.ProjectID, req.ID, reqReason), nil
+	}
+	if req.UsesTaskResult() {
+		readyCards, cErr := w.loadReadyCardWorkspaces(ctx, requestID)
+		if cErr != nil {
+			return RequestWorkspaceFilesSnapshot{}, cErr
+		}
+		if len(readyCards) > 0 {
+			return w.observeTaskResultCardFiles(ctx, req, proj, readyCards, opts)
+		}
+	}
 	before, reason, err := w.loadActiveWorkspaceBinding(ctx, requestID)
 	if err != nil {
 		return RequestWorkspaceFilesSnapshot{}, err
@@ -284,6 +325,152 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 	}, nil
 }
 
+type taskResultFilesAggregate struct {
+	files          []string
+	observedAt     string
+	baseRev        string
+	headRev        string
+	incomplete     bool
+	truncated      bool
+	hidden         bool
+	successCount   int
+	firstErrReason string
+}
+
+func (w *RequestWorkspaces) observeTaskResultCardFiles(
+	ctx context.Context,
+	req domain.Request,
+	proj domain.Project,
+	readyCards []store.RequestWorkspace,
+	opts worktree.ActivityOptions,
+) (RequestWorkspaceFilesSnapshot, error) {
+	now := time.Now().UTC()
+	for _, ws := range readyCards {
+		if ws.ProjectRoot != proj.RootPath {
+			return unavailableRequestFilesSnapshot(now, req.ProjectID, req.ID, "binding_changed"), nil
+		}
+	}
+	agg := w.collectTaskResultCardFiles(ctx, readyCards, opts)
+	if agg.successCount == 0 {
+		reason := agg.firstErrReason
+		if reason == "" {
+			reason = "inspection_failed"
+		}
+		return unavailableRequestFilesSnapshot(time.Now().UTC(), req.ProjectID, req.ID, reason), nil
+	}
+	primaryBinding := activeWorkspaceBinding{
+		req:   req,
+		proj:  proj,
+		ws:    store.RequestWorkspace{RepoCommonDir: readyCards[0].RepoCommonDir},
+		hasWS: true,
+	}
+	shared, sharedIncomplete := w.observeSharedFilesForRequest(ctx, primaryBinding, worktree.WorkspaceActivity{
+		Files:      agg.files,
+		Incomplete: agg.incomplete,
+	}, opts)
+	afterReq, afterProj, afterReason, err := w.loadActiveRequestProject(ctx, req.ID)
+	if err != nil {
+		return RequestWorkspaceFilesSnapshot{}, err
+	}
+	if afterReason != "" {
+		return unavailableRequestFilesSnapshot(time.Now().UTC(), req.ProjectID, req.ID, afterReason), nil
+	}
+	afterReady, err := w.loadReadyCardWorkspaces(ctx, req.ID)
+	if err != nil {
+		return RequestWorkspaceFilesSnapshot{}, err
+	}
+	if afterReq.ProjectID != req.ProjectID || afterProj.RootPath != proj.RootPath || !slices.Equal(readyCards, afterReady) {
+		return unavailableRequestFilesSnapshot(time.Now().UTC(), req.ProjectID, req.ID, "binding_changed"), nil
+	}
+	return RequestWorkspaceFilesSnapshot{
+		ObservedAt:            agg.observedAt,
+		ProjectID:             req.ProjectID,
+		RequestID:             req.ID,
+		BaseRevision:          agg.baseRev,
+		HeadRevision:          agg.headRev,
+		Available:             true,
+		Incomplete:            agg.incomplete,
+		Truncated:             agg.truncated,
+		Hidden:                agg.hidden,
+		Files:                 agg.files,
+		SharedFiles:           shared,
+		SharedFilesIncomplete: sharedIncomplete,
+	}, nil
+}
+
+func (w *RequestWorkspaces) collectTaskResultCardFiles(
+	ctx context.Context,
+	readyCards []store.RequestWorkspace,
+	opts worktree.ActivityOptions,
+) taskResultFilesAggregate {
+	budget := opts.Timeout
+	if budget <= 0 {
+		budget = WorkspaceActivityTimeout
+	}
+	obsCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	agg := taskResultFilesAggregate{files: []string{}}
+	seen := make(map[string]struct{})
+	commonBase := ""
+	baseMixed := false
+	for _, ws := range readyCards {
+		if obsCtx.Err() != nil {
+			agg.incomplete = true
+			if agg.firstErrReason == "" {
+				agg.firstErrReason = "timeout"
+			}
+			break
+		}
+		act, err := w.currentManager().ObserveActivity(obsCtx, ws, opts)
+		if err != nil {
+			agg.incomplete = true
+			if agg.firstErrReason == "" {
+				agg.firstErrReason = mapActivityUnavailableReason(err)
+			}
+			continue
+		}
+		agg.successCount++
+		if act.ObservedAt > agg.observedAt {
+			agg.observedAt = act.ObservedAt
+		}
+		agg.incomplete = agg.incomplete || act.Incomplete
+		agg.truncated = agg.truncated || act.Truncated
+		agg.hidden = agg.hidden || act.Hidden
+		if len(readyCards) == 1 {
+			agg.baseRev = act.BaseRevision
+			agg.headRev = act.HeadRevision
+		} else if !baseMixed {
+			if commonBase == "" {
+				commonBase = act.BaseRevision
+			} else if act.BaseRevision != commonBase {
+				commonBase = ""
+				baseMixed = true
+			}
+		}
+		for _, f := range act.Files {
+			if _, ok := seen[f]; !ok {
+				seen[f] = struct{}{}
+				agg.files = append(agg.files, f)
+			}
+		}
+	}
+	if len(readyCards) > 1 {
+		agg.baseRev = commonBase
+	}
+	slices.Sort(agg.files)
+	maxPaths := opts.MaxPaths
+	if maxPaths <= 0 {
+		maxPaths = worktree.DefaultActivityMaxPaths
+	}
+	if len(agg.files) > maxPaths {
+		agg.files = agg.files[:maxPaths]
+		agg.truncated = true
+		agg.incomplete = true
+	}
+	return agg
+}
+
 func (w *RequestWorkspaces) observeSharedFilesForRequest(
 	ctx context.Context,
 	primary activeWorkspaceBinding,
@@ -318,23 +505,14 @@ func (w *RequestWorkspaces) observeSharedFilesForRequest(
 			incomplete = true
 			break
 		}
-		if peer.Workspace.ProjectRoot != peer.ProjectRoot {
+		sibFiles, sibObservedAt, sibIncomplete, ok := w.observeSiblingPeerFiles(sibCtx, peer, opts)
+		if !ok {
 			incomplete = true
 			continue
 		}
-		sibAct, sibErr := w.currentManager().ObserveActivity(sibCtx, peer.Workspace, opts)
-		if sibErr != nil {
-			incomplete = true
-			continue
-		}
-		after, afterReason, err := w.loadActiveWorkspaceBinding(sibCtx, peer.RequestID)
-		if err != nil || afterReason != "" || after.ws != peer.Workspace || after.proj.RootPath != peer.ProjectRoot {
-			incomplete = true
-			continue
-		}
-		overlap := intersectSortedPaths(primarySet, sibAct.Files)
+		overlap := intersectSortedPaths(primarySet, sibFiles)
 		if len(overlap) == 0 {
-			if primaryAct.Incomplete || sibAct.Incomplete {
+			if primaryAct.Incomplete || sibIncomplete {
 				incomplete = true
 			}
 			continue
@@ -344,12 +522,57 @@ func (w *RequestWorkspaces) observeSharedFilesForRequest(
 			ProjectID:   peer.ProjectID,
 			ProjectName: peer.ProjectName,
 			RequestGoal: truncateSharedGoal(peer.RequestGoal, maxSharedGoalPreviewLen),
-			ObservedAt:  sibAct.ObservedAt,
+			ObservedAt:  sibObservedAt,
 			Files:       overlap,
-			Incomplete:  primaryAct.Incomplete || sibAct.Incomplete,
+			Incomplete:  primaryAct.Incomplete || sibIncomplete,
 		})
 	}
 	return shared, incomplete
+}
+
+func (w *RequestWorkspaces) observeSiblingPeerFiles(
+	sibCtx context.Context,
+	peer store.ActiveSiblingWorkspace,
+	opts worktree.ActivityOptions,
+) (files []string, observedAt string, incomplete, ok bool) {
+	if domain.ProtocolUsesTaskResult(peer.ProtocolVersion) {
+		readyCards, err := w.loadReadyCardWorkspaces(sibCtx, peer.RequestID)
+		if err != nil {
+			return nil, "", true, false
+		}
+		if len(readyCards) > 0 {
+			for _, ws := range readyCards {
+				if ws.ProjectRoot != peer.ProjectRoot {
+					return nil, "", true, false
+				}
+			}
+			agg := w.collectTaskResultCardFiles(sibCtx, readyCards, opts)
+			if agg.successCount == 0 {
+				return nil, "", true, false
+			}
+			afterReq, afterProj, afterReason, err := w.loadActiveRequestProject(sibCtx, peer.RequestID)
+			if err != nil || afterReason != "" || afterReq.ProjectID != peer.ProjectID || afterProj.RootPath != peer.ProjectRoot {
+				return nil, "", true, false
+			}
+			afterReady, err := w.loadReadyCardWorkspaces(sibCtx, peer.RequestID)
+			if err != nil || !slices.Equal(readyCards, afterReady) {
+				return nil, "", true, false
+			}
+			return agg.files, agg.observedAt, agg.incomplete, true
+		}
+	}
+	if !peer.HasWorkspace || peer.Workspace.ProjectRoot != peer.ProjectRoot {
+		return nil, "", true, false
+	}
+	sibAct, sibErr := w.currentManager().ObserveActivity(sibCtx, peer.Workspace, opts)
+	if sibErr != nil {
+		return nil, "", true, false
+	}
+	after, afterReason, err := w.loadActiveWorkspaceBinding(sibCtx, peer.RequestID)
+	if err != nil || afterReason != "" || after.ws != peer.Workspace || after.proj.RootPath != peer.ProjectRoot {
+		return nil, "", true, false
+	}
+	return sibAct.Files, sibAct.ObservedAt, sibAct.Incomplete, true
 }
 
 func intersectSortedPaths(primarySet map[string]struct{}, siblingFiles []string) []string {

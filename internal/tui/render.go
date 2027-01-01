@@ -299,9 +299,27 @@ func formatAttentionFooter(s *State, cur *ViewFrame, width int) styledLine {
 	return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
 }
 
+func requestDetailUsesTaskResult(d *RequestDetail) bool {
+	if d == nil {
+		return false
+	}
+	if d.Request != nil {
+		return d.Request.UsesTaskResult()
+	}
+	return domain.ProtocolUsesTaskResult(d.SourceProtocol)
+}
+
 func formatRequestFooter(s *State, cur *ViewFrame, width int) styledLine {
+	diffHint := "d diff"
 	extra := ""
 	if cur.Request != nil {
+		if cur.Request.SourceCardID != "" && requestDetailUsesTaskResult(cur.Request) {
+			if cur.Request.SourceCardShortID > 0 {
+				diffHint = fmt.Sprintf("d diff #%d", cur.Request.SourceCardShortID)
+			} else {
+				diffHint = "d diff карт."
+			}
+		}
 		if _, ok := s.findAttentionForRequest(cur.Request.RequestID); ok {
 			extra = " · o вопрос/блок"
 		}
@@ -309,7 +327,7 @@ func formatRequestFooter(s *State, cur *ViewFrame, width int) styledLine {
 			extra += " · a ответить"
 		}
 	}
-	return styledLine{text: Truncate(" ↑/↓ прокрутка · d diff"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
+	return styledLine{text: Truncate(" ↑/↓ прокрутка · "+diffHint+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
 }
 
 func renderMainBody(s *State, width, bodyHeight int) []styledLine {

@@ -113,3 +113,124 @@ func TestClientGetCardDiffScopes(t *testing.T) {
 		t.Fatalf("GetCardDiff(chain) failed: p=%+v err=%v sawChain=%v", p, err, sawChain.Load())
 	}
 }
+
+// Observable failure: pressing Enter on a task_result_v1 card in Kanban and
+// then 'd' inside ViewRequest previously opened GET /v1/requests/{id}/diff
+// (showing base..base · файлов: 0 on the untouched coordinator branch).
+// Conversely, pressing Enter on a multi-card Tree parent row MUST NOT silently
+// bind the first card, and !Available responses MUST display localized reason + Note.
+func TestTaskResultViewRequestAndTreeDiffBehavior(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	reqID := "11111111-1111-4111-8111-111111111111"
+	card1 := "22222222-2222-4222-8222-222222222222"
+	card2 := "55555555-5555-4555-8555-555555555555"
+
+	s := NewState("http://127.0.0.1:7331")
+	s.Status = StatusFresh
+	s.HasSnapshot = true
+	_ = s.openKanbanTasks("")
+	kt := s.CurrentView().KanbanTasks
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey: kt.queryKey(0), FetchedAt: now,
+		Report: store.KanbanTasksReport{
+			AsOf:     now.Format(time.RFC3339Nano),
+			Projects: sampleKanbanProjects(),
+			Tasks: []store.KanbanTaskItem{
+				{
+					ID: "card:" + card1, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+					RequestID: reqID, RequestShortID: 108, RequestGoal: "Inspect MVP", RequestState: "in_progress",
+					ProtocolVersion: domain.RequestProtocolTaskResult,
+					CardID:          &card1, CardShortID: 109, Title: "Card A", BoardStage: "review",
+				},
+				{
+					ID: "card:" + card2, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+					RequestID: reqID, RequestShortID: 108, RequestGoal: "Inspect MVP", RequestState: "in_progress",
+					ProtocolVersion: domain.RequestProtocolTaskResult,
+					CardID:          &card2, CardShortID: 110, Title: "Card B", BoardStage: "development",
+				},
+			},
+		},
+	})
+	kt.SelectedID = "card:" + card1
+
+	// 1. Kanban card -> Enter -> ViewRequest refresh -> footer shows "d diff #109" -> 'd' opens card1 diff!
+	enterAct := s.HandleKey(Key{Code: KeyEnter}, 24)
+	if enterAct.Kind != ActionFetchDetail || enterAct.View != ViewRequest || enterAct.RequestID != reqID {
+		t.Fatalf("expected ViewRequest fetch on Enter, got %+v", enterAct)
+	}
+	s.ApplyRequestDetail(RequestDetail{
+		RequestID: reqID, ProjectName: "Alpha", Loaded: true,
+		Request: &domain.Request{
+			ID: reqID, ShortID: 108, ProjectID: kanbanProjA,
+			ProtocolVersion: domain.RequestProtocolTaskResult, State: "in_progress", Goal: "Inspect MVP",
+		},
+		Cards: []domain.RequestCard{
+			{ID: card1, ShortID: 109, RequestID: reqID, Title: "Card A updated", State: "review"},
+			{ID: card2, ShortID: 110, RequestID: reqID, Title: "Card B", State: "development"},
+		},
+	})
+	footer := formatRequestFooter(s, s.CurrentView(), 120).text
+	if !strings.Contains(footer, "d diff #109") {
+		t.Fatalf("expected ViewRequest footer to show card diff hotkey #109, got %q", footer)
+	}
+	diffAct := s.HandleKey(Key{Code: KeyRune, Rune: 'd'}, 24)
+	if diffAct.Kind != ActionFetchDetail || diffAct.View != ViewRequestDiff || diffAct.CardID != card1 || diffAct.DiffScope != "task" {
+		t.Fatalf("expected ViewRequest 'd' from card #109 to open card diff, got %+v", diffAct)
+	}
+	if s.CurrentView().RequestDiff.CardTitle != "Card A updated" {
+		t.Fatalf("expected refreshed card title, got %q", s.CurrentView().RequestDiff.CardTitle)
+	}
+
+	assertTaskResultTreeParentAndUnavailableDiffRender(t, s, reqID, card1)
+}
+
+func assertTaskResultTreeParentAndUnavailableDiffRender(t *testing.T, s *State, reqID, card1 string) {
+	t.Helper()
+	// Back to Kanban -> switch to Tree view ('v'), select parent row #108 -> Enter -> 'd' MUST NOT pick card1!
+	_ = s.HandleKey(Key{Code: KeyEsc}, 24)
+	_ = s.HandleKey(Key{Code: KeyEsc}, 24)
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'v'}, 24)
+	kt := s.CurrentView().KanbanTasks
+	kt.TreeSelectedKey = "req:" + reqID
+	_ = s.HandleKey(Key{Code: KeyEnter}, 24)
+	s.ApplyRequestDetail(RequestDetail{
+		RequestID: reqID, ProjectName: "Alpha", Loaded: true,
+		Request: &domain.Request{
+			ID: reqID, ShortID: 108, ProjectID: kanbanProjA,
+			ProtocolVersion: domain.RequestProtocolTaskResult, State: "in_progress", Goal: "Inspect MVP",
+		},
+	})
+	parentDiffAct := s.HandleKey(Key{Code: KeyRune, Rune: 'd'}, 24)
+	if parentDiffAct.Kind != ActionFetchDetail || parentDiffAct.View != ViewRequestDiff || parentDiffAct.CardID != "" || parentDiffAct.DiffScope != "local" {
+		t.Fatalf("tree parent Enter->'d' must delegate to server request diff (no blind first-card pick), got %+v", parentDiffAct)
+	}
+	// Render server multi-card unavailable note cleanly.
+	s.ApplyRequestDiff(RequestDiffUpdate{
+		RequestID: reqID, Scope: "local",
+		Patch: domain.RequestDiffPatch{
+			Available:         false,
+			UnavailableReason: "task_result_select_card",
+			Note:              "В task_result_v1 изменения изолированы по карточкам (#109, #110).",
+		},
+	})
+	lines := renderRequestDiffBody(s, s.CurrentView(), 120, 20)
+	joined := make([]string, len(lines))
+	for i, l := range lines {
+		joined[i] = l.text
+	}
+	body := strings.Join(joined, "\n")
+	if !strings.Contains(body, "выберите конкретную карточку") || !strings.Contains(body, "#109, #110") {
+		t.Fatalf("expected localized reason and note in unavailable diff body:\n%s", body)
+	}
+	// Render server single-card delegated header cleanly.
+	s.ApplyRequestDiff(RequestDiffUpdate{
+		RequestID: reqID, Scope: "local",
+		Patch: domain.RequestDiffPatch{
+			Available: true, CardID: card1, Scope: "local", Range: "base..head", ChangedFiles: 2, Patch: "+ok",
+		},
+	})
+	lines = renderRequestDiffBody(s, s.CurrentView(), 120, 20)
+	if len(lines) == 0 || !strings.Contains(lines[0].text, "карточка "+ShortID(card1)) {
+		t.Fatalf("expected delegated single-card id in request diff header, got %+v", lines)
+	}
+}
