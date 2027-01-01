@@ -125,6 +125,7 @@ DROP TRIGGER IF EXISTS card_results_no_delete;
 DROP TABLE IF EXISTS card_delivery_attempts;
 DROP TABLE IF EXISTS card_deliveries;
 DROP TABLE IF EXISTS card_acceptance_runs;
+DROP TABLE IF EXISTS card_review_repeat_stops;
 DROP TABLE IF EXISTS card_review_pauses;
 DROP TABLE IF EXISTS card_review_grants;
 DROP TABLE IF EXISTS card_reviews;

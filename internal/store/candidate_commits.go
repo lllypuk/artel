@@ -61,6 +61,11 @@ func validateSubmitCandidateTaskResultFences(t *requestTx, target RequestTarget)
 	} else if activeOp {
 		return domain.Conflict("card technical operation is in progress")
 	}
+	if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, target.CardID); err != nil {
+		return err
+	} else if stop != nil {
+		return domain.Conflict("card review is stopped after repeated findings; clear repeat stop before submitting candidate")
+	}
 	cardWS, hasCardWS, wsErr := loadCardWorkspace(t.ctx, t.tx, target.CardID)
 	if wsErr != nil {
 		return wsErr

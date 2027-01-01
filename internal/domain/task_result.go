@@ -77,6 +77,8 @@ type TaskSpec struct {
 	DeliveryTarget     string `json:"delivery_target,omitempty"`
 	AcceptanceCriteria string `json:"acceptance_criteria,omitempty"`
 	VerificationMethod string `json:"verification_method,omitempty"`
+	ManualFallback     string `json:"manual_fallback,omitempty"`
+	Exclusions         string `json:"exclusions,omitempty"`
 }
 
 // EffectiveDeliverableKind returns the resolved deliverable kind ("git" default).
@@ -118,6 +120,8 @@ func (s *TaskSpec) Validate() error {
 		{"expected_result", s.ExpectedResult, 2048},
 		{"acceptance_criteria", s.AcceptanceCriteria, 4096},
 		{"verification_method", s.VerificationMethod, 2048},
+		{"manual_fallback", s.ManualFallback, 2048},
+		{"exclusions", s.Exclusions, 2048},
 	} {
 		if field.val == "" {
 			continue

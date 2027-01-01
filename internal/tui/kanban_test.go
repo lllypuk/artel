@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1845,5 +1846,237 @@ func TestViewRequestClosureObservedByMetaPollReloadsFinalCardsWithoutCachingStal
 				t.Fatalf("Run closure transition: %v", err)
 			}
 		})
+	}
+}
+
+// Observable failure: TUI Kanban board, preview, and tree view must honestly
+// distinguish active review, accepted legacy review wait, unaccepted
+// task_result_v1 repeat-stop (NEVER claiming acceptance!), accepted MR wait,
+// external completion awaiting closure, and closed_external (NEVER done).
+func TestKanbanHonestReviewAndExternalClosureStatuses(t *testing.T) {
+	now := time.Date(2027, 1, 1, 15, 0, 0, 0, time.UTC)
+	cardChecking := "c1111111-1111-4111-8111-111111111111"
+	cardRepeat := "c2222222-1111-4111-8111-111111111111"
+	cardMR := "c3333333-1111-4111-8111-111111111111"
+	cardLegacyAcc := "c4444444-1111-4111-8111-111111111111"
+	reqTR := "a1111111-1111-4111-8111-111111111111"
+	reqLeg := "a2222222-1111-4111-8111-111111111111"
+	reqExtWait := "a3333333-1111-4111-8111-111111111111"
+	reqExtClosed := "a4444444-1111-4111-8111-111111111111"
+
+	itemChecking := store.KanbanTaskItem{
+		ID: "card:" + cardChecking, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: reqTR, RequestShortID: 110, RequestGoal: "MVP flow", RequestState: "in_progress",
+		ProtocolVersion: domain.RequestProtocolTaskResult,
+		CardID:          &cardChecking, CardShortID: 111, Title: "Проверяемая задача", BoardStage: "review",
+		ActiveReview: &store.OverviewReview{ID: "rev-1", Round: 1, State: domain.RequestReviewRunning},
+	}
+	itemRepeat := store.KanbanTaskItem{
+		ID: "card:" + cardRepeat, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: reqTR, RequestShortID: 110, RequestGoal: "MVP flow", RequestState: "in_progress",
+		ProtocolVersion: domain.RequestProtocolTaskResult,
+		CardID:          &cardRepeat, CardShortID: 112, Title: "Повторная остановка", BoardStage: "review",
+		CardReviewStatus: domain.CardReviewStatusPendingReview,
+		Blocked: &store.KanbanBlocker{
+			Participant: cardRepeat, Role: "developer", BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_failed",
+		},
+		ReviewBudget: &domain.KanbanReviewBudgetSummary{
+			ConsumedRounds: 2, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3,
+			RepeatStopActive: true, RepeatStopCause: "heuristic repeat: auth.go",
+		},
+	}
+	itemMR := store.KanbanTaskItem{
+		ID: "card:" + cardMR, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: reqTR, RequestShortID: 110, RequestGoal: "MVP flow", RequestState: "in_progress",
+		ProtocolVersion: domain.RequestProtocolTaskResult,
+		CardID:          &cardMR, CardShortID: 113, Title: "Ждёт публикации MR", BoardStage: "delivery",
+		CardResultState: &domain.CardResultState{
+			CardID: cardMR, AcceptedResultVersion: 1, AcceptanceState: domain.CardAcceptanceStateAccepted,
+			DeliveryTarget: domain.DeliveryTargetMR, PublicationState: domain.CardPublicationStateAwaitingPublishApproval,
+		},
+	}
+	itemLegacyAccepted := store.KanbanTaskItem{
+		ID: "card:" + cardLegacyAcc, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: reqLeg, RequestShortID: 120, RequestGoal: "Legacy accepted", RequestState: "in_progress",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		CardID:          &cardLegacyAcc, CardShortID: 121, Title: "Принятая legacy", BoardStage: "review",
+		CardReviewStatus: domain.CardReviewStatusAccepted,
+		ReviewBudget: &domain.KanbanReviewBudgetSummary{
+			ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+		},
+	}
+	itemExtWait := store.KanbanTaskItem{
+		ID: "req:" + reqExtWait, Kind: "request", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: reqExtWait, RequestShortID: 130, RequestGoal: "Ждёт закрытия извне", RequestState: "in_progress",
+		Title: "Ждёт закрытия извне", BoardStage: "review",
+		ExternalCompletionRecorded: true, ExternalCompletionRevision: strings.Repeat("e", 40),
+	}
+	itemExtClosed := store.KanbanTaskItem{
+		ID: "req:" + reqExtClosed, Kind: "request", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: reqExtClosed, RequestShortID: 140, RequestGoal: "Закрыто внешне", RequestState: domain.RequestClosedExternal,
+		Title: "Закрыто внешне", BoardStage: "closed_external", ClosedExternal: true,
+		ExternalCompletionRecorded: true, ExternalCompletionRevision: strings.Repeat("f", 40),
+	}
+
+	assertTaskPrimaryAndPreview := func(item store.KanbanTaskItem, wantPrimary, wantDetail, forbidPrimary string) {
+		t.Helper()
+		primary, _ := formatTaskPrimaryLine(item, now, now)
+		if !strings.Contains(primary, wantPrimary) {
+			t.Fatalf("item %s primary=%q missing %q", item.Title, primary, wantPrimary)
+		}
+		if forbidPrimary != "" && strings.Contains(primary, forbidPrimary) {
+			t.Fatalf("item %s primary=%q must NOT contain %q", item.Title, primary, forbidPrimary)
+		}
+		details := strings.Join(formatTaskPreviewDetails(item, now, now, ""), " · ")
+		if !strings.Contains(details, wantDetail) {
+			t.Fatalf("item %s details=%q missing %q", item.Title, details, wantDetail)
+		}
+	}
+
+	assertTaskPrimaryAndPreview(itemChecking, "Ревью r1: идёт", "проверяется (адресат: система)", "Принято")
+	assertTaskPrimaryAndPreview(itemRepeat, "Остановка ревью (повтор 2/5)", "не принята · адресат: владелец", "Принято")
+	assertTaskPrimaryAndPreview(itemMR, "Принято (v1) · ждёт MR", "ждёт публикации MR", "")
+	assertTaskPrimaryAndPreview(itemLegacyAccepted, "Принято · ждёт ревью (Влад.)", "принято, ждёт решения по ревью", "")
+	assertTaskPrimaryAndPreview(itemExtWait, "Внешн. итог · ждёт закрытия", "внешний результат записан", "Закрыт извне")
+	assertTaskPrimaryAndPreview(itemExtClosed, "Закрыт извне", "закрыто внешне (не done)", "Готово")
+
+	// Tree view renders concrete card stages and request tags cleanly.
+	if line := formatKanbanTreeCardLine(itemChecking, false, false, 120, "").text; !strings.Contains(line, "[проверяется]") {
+		t.Fatalf("tree checking card missing [проверяется]: %s", line)
+	}
+	if line := formatKanbanTreeCardLine(itemRepeat, false, false, 120, "").text; !strings.Contains(line, "! повтор ревью (владелец)") || strings.Contains(line, "Принято") {
+		t.Fatalf("tree repeat-stop card unexpected: %s", line)
+	}
+	if line := formatKanbanTreeCardLine(itemMR, true, false, 120, "").text; !strings.Contains(line, "[ждёт MR]") {
+		t.Fatalf("tree MR wait card missing [ждёт MR]: %s", line)
+	}
+	if tags := kanbanTreeRequestTags(&kanbanRequestGroup{RequestState: "in_progress", PrimaryTask: itemExtWait}); !slices.Contains(tags, "внешн. итог → закрыть") {
+		t.Fatalf("tree external-wait request tags unexpected: %v", tags)
+	}
+	if tags := kanbanTreeRequestTags(&kanbanRequestGroup{RequestState: domain.RequestClosedExternal, PrimaryTask: itemExtClosed}); !slices.Contains(tags, "закрыто внешне") {
+		t.Fatalf("tree closed_external request tags unexpected: %v", tags)
+	}
+
+	assertKanbanHonestStatusEdgeCombinations(t, now, itemChecking, itemRepeat, itemLegacyAccepted, itemExtWait)
+}
+
+func assertKanbanHonestStatusEdgeCombinations(t *testing.T, now time.Time, itemChecking, itemRepeat, itemLegacyAccepted, itemExtWait store.KanbanTaskItem) {
+	t.Helper()
+	// Real Kanban combinations: Exhausted=true alongside active or passed final round
+	// must NOT claim "ждёт решения по ревью" or awaiting owner decision.
+	itemRunningFinal := itemChecking
+	itemRunningFinal.ReviewBudget = &domain.KanbanReviewBudgetSummary{ConsumedRounds: 5, EffectiveMaxRounds: 5, Exhausted: true}
+	if det := strings.Join(formatTaskPreviewDetails(itemRunningFinal, now, now, ""), " · "); strings.Contains(det, "ждёт решения по ревью") {
+		t.Fatalf("running 5/5 card review must NOT claim awaiting owner decision: %s", det)
+	}
+	assertKanbanHonestStatusCandidatePassAndOptionalReview(t, now, itemChecking, itemRepeat)
+	itemLegacyPassedFinal := itemLegacyAccepted
+	itemLegacyPassedFinal.LatestReview = &store.OverviewReview{ID: "rev-5", Round: 5, State: domain.RequestReviewPassed}
+	if isItemAwaitingOwnerReviewDecision(itemLegacyPassedFinal) {
+		t.Fatalf("passed 5/5 legacy review must NOT be treated as awaiting owner review decision")
+	}
+	// Running candidate_review consuming the last round (ActiveReview==nil, Exhausted==true) suppresses owner exhaustion guidance.
+	itemRunningCandFinal := itemChecking
+	itemRunningCandFinal.ActiveReview = nil
+	itemRunningCandFinal.ActiveTechOp = &domain.KanbanTechOpSummary{
+		ID: "op-5", Kind: domain.TechOpKindCandidateReview, Status: domain.TechOpStatusRunning, AttemptNo: 2, BudgetConsumed: true,
+	}
+	itemRunningCandFinal.ReviewBudget = &domain.KanbanReviewBudgetSummary{ConsumedRounds: 5, EffectiveMaxRounds: 5, Exhausted: true}
+	if det := strings.Join(formatTaskPreviewDetails(itemRunningCandFinal, now, now, ""), " · "); !strings.Contains(det, "проверяется") || strings.Contains(det, "ждёт решения по ревью") {
+		t.Fatalf("running final candidate_review must show проверяется without awaiting owner guidance: %s", det)
+	}
+	if sec, _ := formatTaskSecondaryLine(itemRunningCandFinal, false); strings.Contains(sec, "лимит") {
+		t.Fatalf("running final candidate_review must NOT show [Ревью 5/5 · лимит] badge: %s", sec)
+	}
+	// Active acceptance checks (card_check) render as проверяется in preview and tree view.
+	itemAccChecks := itemChecking
+	itemAccChecks.ActiveReview = nil
+	itemAccChecks.BoardStage = "testing"
+	itemAccChecks.StageDetail = "card_check"
+	itemAccChecks.ActiveAcceptanceChecks = true
+	if det := strings.Join(formatTaskPreviewDetails(itemAccChecks, now, now, ""), " · "); !strings.Contains(det, "проверяется") {
+		t.Fatalf("active acceptance checks must show проверяется in preview: %s", det)
+	}
+	if line := formatKanbanTreeCardLine(itemAccChecks, false, false, 120, "").text; !strings.Contains(line, "[проверяется]") {
+		t.Fatalf("active acceptance checks must show [проверяется] in tree view: %s", line)
+	}
+	// Open request with external completion recorded must NOT suppress underlying card repeat-stop in preview.
+	itemExtAndRepeat := itemRepeat
+	itemExtAndRepeat.ExternalCompletionRecorded = true
+	itemExtAndRepeat.ExternalCompletionRevision = strings.Repeat("e", 40)
+	if det := strings.Join(formatTaskPreviewDetails(itemExtAndRepeat, now, now, ""), " · "); !strings.Contains(det, "внешний результат записан") || !strings.Contains(det, "остановка ревью задачи: повтор причины") {
+		t.Fatalf("external completion note must not hide card repeat-stop in preview: %s", det)
+	}
+	// Terminal done/rejected requests with external_completion_recorded must NOT show awaiting-closure badge or preview hint.
+	itemDoneWithExt := itemExtWait
+	itemDoneWithExt.RequestState = "done"
+	itemDoneWithExt.BoardStage = "done"
+	if sec, _ := formatTaskSecondaryLine(itemDoneWithExt, false); strings.Contains(sec, "Внешн. итог") {
+		t.Fatalf("done request must NOT show [Внешн. итог] warning badge: %s", sec)
+	}
+	if det := strings.Join(formatTaskPreviewDetails(itemDoneWithExt, now, now, ""), " · "); strings.Contains(det, "ждёт закрытия извне") {
+		t.Fatalf("done request must NOT show external-closure wait hint: %s", det)
+	}
+}
+
+func assertKanbanHonestStatusCandidatePassAndOptionalReview(t *testing.T, now time.Time, itemChecking, itemRepeat store.KanbanTaskItem) {
+	t.Helper()
+	passedTrue := true
+	passedFalse := false
+	reqFalse := false
+	itemPassedFinal := itemChecking
+	itemPassedFinal.ActiveReview = nil
+	itemPassedFinal.LatestReview = &store.OverviewReview{ID: "rev-5", Round: 5, State: domain.RequestReviewPassed}
+	itemPassedFinal.ReviewBudget = &domain.KanbanReviewBudgetSummary{ConsumedRounds: 5, EffectiveMaxRounds: 5, Exhausted: true, CurrentCandidatePassed: &passedTrue}
+	if det := strings.Join(formatTaskPreviewDetails(itemPassedFinal, now, now, ""), " · "); strings.Contains(det, "ждёт решения по ревью") {
+		t.Fatalf("passed 5/5 card review must NOT claim awaiting owner decision: %s", det)
+	}
+	// Stale v1 pass (CurrentCandidatePassed=false) on resubmitted v2 (even on same SHA)
+	// MUST surface awaiting-owner guidance in both preview and secondary badge.
+	itemStalePassV2 := itemChecking
+	itemStalePassV2.ActiveReview = nil
+	itemStalePassV2.CardRevision = strings.Repeat("1", 40)
+	itemStalePassV2.LatestReview = &store.OverviewReview{ID: "rev-1", Round: 1, State: domain.RequestReviewPassed, Revision: strings.Repeat("1", 40)}
+	itemStalePassV2.ReviewBudget = &domain.KanbanReviewBudgetSummary{
+		ConsumedRounds: 1, EffectiveMaxRounds: 1, OwnerGrantsRemaining: 3, Exhausted: true,
+		CurrentCandidatePassed: &passedFalse,
+	}
+	if !isItemReviewBudgetAwaitingOwner(itemStalePassV2) {
+		t.Fatalf("stale v1 pass on v2 must mark item as awaiting owner review decision")
+	}
+	if det := strings.Join(formatTaskPreviewDetails(itemStalePassV2, now, now, ""), " · "); !strings.Contains(det, "ждёт решения по ревью") {
+		t.Fatalf("stale v1 pass on v2 must show awaiting owner decision in preview: %s", det)
+	}
+	if sec, _ := formatTaskSecondaryLine(itemStalePassV2, false); !strings.Contains(sec, "[Ревью 1/1 · лимит]") {
+		t.Fatalf("stale v1 pass on v2 must show [Ревью 1/1 · лимит] secondary badge: %s", sec)
+	}
+	// Optional review (ReviewRequired=false) exhausted via candidate_review without repeat-stop
+	// must NOT claim awaiting owner decision, while active repeat-stop STILL surfaces.
+	itemOptCandExhausted := itemChecking
+	itemOptCandExhausted.ActiveReview = nil
+	itemOptCandExhausted.LatestReview = nil
+	itemOptCandExhausted.ReviewBudget = &domain.KanbanReviewBudgetSummary{
+		ReviewRequired: &reqFalse, ConsumedRounds: 1, EffectiveMaxRounds: 1, Exhausted: true,
+		CurrentCandidatePassed: &passedFalse,
+	}
+	if isItemReviewBudgetAwaitingOwner(itemOptCandExhausted) {
+		t.Fatalf("optional review (review_required=false) without repeat-stop must NOT await owner decision")
+	}
+	if det := strings.Join(formatTaskPreviewDetails(itemOptCandExhausted, now, now, ""), " · "); strings.Contains(det, "ждёт решения по ревью") {
+		t.Fatalf("optional review without repeat-stop must NOT show awaiting owner decision in preview: %s", det)
+	}
+	if sec, _ := formatTaskSecondaryLine(itemOptCandExhausted, false); strings.Contains(sec, "лимит") {
+		t.Fatalf("optional review without repeat-stop must NOT show [Ревью 1/1 · лимит] badge: %s", sec)
+	}
+	itemOptRepeat := itemRepeat
+	itemOptRepeat.ReviewBudget = &domain.KanbanReviewBudgetSummary{
+		ReviewRequired: &reqFalse, ConsumedRounds: 2, EffectiveMaxRounds: 5,
+		RepeatStopActive: true, RepeatStopCause: "heuristic repeat: opt.go",
+	}
+	if !isItemReviewBudgetAwaitingOwner(itemOptRepeat) {
+		t.Fatalf("optional review with active repeat-stop MUST still mark awaiting owner decision")
+	}
+	if sec, _ := formatTaskSecondaryLine(itemOptRepeat, false); !strings.Contains(sec, "[Ревью 2/5 · повтор]") {
+		t.Fatalf("optional review with active repeat-stop must show repeat badge: %s", sec)
 	}
 }

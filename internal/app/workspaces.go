@@ -830,7 +830,7 @@ func (w *RequestWorkspaces) ResolveVerifiedCandidateHint(ctx context.Context, re
 func needsReviewPolicyForMutation(target store.RequestTarget, in store.RequestInput) bool {
 	switch target.Action {
 	case "request-review", "review-continue", "review-pause", "review-pause-clear",
-		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear":
+		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-review-repeat-clear":
 		return true
 	case "move":
 		return target.Actor == domain.RequestOwner || in.ReviewAction == domain.CardReviewActionAccept ||

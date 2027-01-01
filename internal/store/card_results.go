@@ -379,6 +379,18 @@ ON CONFLICT(card_id) DO UPDATE SET
 }
 
 func (t *requestTx) verifyTaskResultAcceptanceGatesTx(c domain.RequestCard, latest domain.CardResult) error {
+	if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, c.ID); err != nil {
+		return err
+	} else if stop != nil {
+		return domain.Conflict("card review is stopped after repeated findings; owner must clear repeat stop and verify a new revision before acceptance")
+	}
+	if latest.DeliverableKind == domain.DeliverableKindGit && latest.HeadRevision != "" {
+		if stoppedHead, err := hasRepeatStopForCardHeadTx(t.ctx, t.tx, c.ID, latest.HeadRevision); err != nil {
+			return err
+		} else if stoppedHead {
+			return domain.Conflict("repeat-stopped revision cannot be accepted; rework and submit a new revision")
+		}
+	}
 	if blocked, err := hasBlockingDecisionsForCardTx(t.ctx, t.tx, t.RequestID, c.ID, ""); err != nil {
 		return err
 	} else if blocked {

@@ -36,6 +36,10 @@ paths:
                   type: string
                   enum: [review_flow_v1, task_result_v1]
                   description: Optional workflow protocol version (defaults to task_result_v1 for coordinator requests and review_flow_v1 for direct requests).
+                review_policy:
+                  type: string
+                  enum: [strict, mvp]
+                  description: Optional explicit owner-selected review policy (defaults to strict; mvp is permitted only for task_result_v1 requests).
                 execution_mode:
                   type: string
                   enum: [coordinator, direct]
@@ -888,6 +892,35 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/CardReviewPauseClearResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/reviews/repeat-stop/clear:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: clearCardReviewRepeatStop
+      description: Owner explicitly clears an active per-card repeat-cause review stop (CAS on stop_id, review_id, result_version, block_event_id, and reason) without spending a +1 grant, launching a review, or accepting the card.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_stop_id, expected_review_id, expected_result_version, expected_block_event_id, reason]
+              properties:
+                expected_stop_id: {$ref: '#/components/schemas/UUID'}
+                expected_review_id: {$ref: '#/components/schemas/UUID'}
+                expected_result_version: {type: integer, format: int64, minimum: 1}
+                expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+                reason: {type: string}
+      responses:
+        '200':
+          description: Cleared per-card repeat-cause review stop
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardReviewRepeatClearResult'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/cards/{card}/reviews/budget:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
@@ -3517,6 +3550,10 @@ components:
           minLength: 1
           maxLength: 64
           description: Request workflow protocol version (omitted for legacy pre-v0.3.0 requests; supported values are review_flow_v1 and task_result_v1).
+        review_policy:
+          type: string
+          enum: [strict, mvp]
+          description: Optional explicit owner-selected review policy (omitted or strict by default; mvp is permitted only for task_result_v1 requests).
         execution_mode:
           type: string
           enum: [coordinator, direct]
@@ -3913,6 +3950,14 @@ components:
         reason: {type: string}
         sources: {type: array, items: {type: string}}
         lenses: {type: array, items: {type: string}}
+        classification: {type: string, enum: [blocking_breakage, deferred_debt, recommendation, unknown]}
+        surface: {type: string, enum: [product, test_harness, unknown]}
+        evidence_mode: {type: string, enum: [reproduced, static, unknown]}
+        cause_key: {type: string}
+        fingerprint_version: {type: string}
+        lineage: {type: string, enum: [new, repeated]}
+        prior_review_id: {$ref: '#/components/schemas/UUID'}
+        prior_finding_id: {type: string}
     WorkRequestReviewOpenQuestion:
       type: object
       additionalProperties: false
@@ -3970,6 +4015,7 @@ components:
             - signaled
             - preflight_error
             - round_limit_reached
+            - repeat_cause_stopped
             - state_changed
             - worker_unconfigured
             - daemon_restart
@@ -3983,6 +4029,7 @@ components:
             - fix_config_and_retry
             - inspect_and_retry
             - review_round_limit_reached
+            - owner_review_repeat_stop
     WorkRequestReview:
       type: object
       additionalProperties: false
@@ -4018,6 +4065,7 @@ components:
         findings: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewFinding'}}
         open_questions: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewOpenQuestion'}}
         findings_truncated: {type: boolean}
+        contract_boundary: {$ref: '#/components/schemas/ReviewContractBoundary'}
         diagnostic: {$ref: '#/components/schemas/WorkRequestReviewDiagnostic'}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
@@ -7232,12 +7280,17 @@ components:
       additionalProperties: false
       required: [consumed_rounds, effective_max_rounds, owner_grants_remaining, exhausted]
       properties:
+        review_required: {type: boolean}
         consumed_rounds: {type: integer, minimum: 0}
         effective_max_rounds: {type: integer, minimum: 1, maximum: 8}
         owner_grants_remaining: {type: integer, minimum: 0}
         exhausted: {type: boolean}
+        current_candidate_passed: {type: boolean}
         pause_mode: {type: string, enum: [local_rework, paused]}
         paused_review_id: {$ref: '#/components/schemas/UUID'}
+        repeat_stop_active: {type: boolean}
+        repeat_stop_id: {$ref: '#/components/schemas/UUID'}
+        repeat_stop_cause: {type: string}
     KanbanTaskItem:
       type: object
       additionalProperties: false
@@ -7268,6 +7321,9 @@ components:
         board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, rejected, unknown]}
         stage_detail: {type: string, minLength: 1}
         closed_external: {type: boolean}
+        external_completion_recorded: {type: boolean}
+        external_completion_revision: {type: string}
+        active_acceptance_checks: {type: boolean}
         delivery_stage: {type: string, enum: [local, verified, delivered]}
         unknown_stage: {type: boolean}
         in_consultation: {type: boolean}
@@ -7450,6 +7506,8 @@ components:
         delivery_target: {type: string, enum: [local, mr]}
         acceptance_criteria: {type: string, maxLength: 4096}
         verification_method: {type: string, maxLength: 2048}
+        manual_fallback: {type: string, maxLength: 2048}
+        exclusions: {type: string, maxLength: 2048}
     CardResultDependency:
       type: object
       additionalProperties: false
@@ -7556,6 +7614,7 @@ components:
         findings: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewFinding'}}
         open_questions: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewOpenQuestion'}}
         findings_truncated: {type: boolean}
+        contract_boundary: {$ref: '#/components/schemas/ReviewContractBoundary'}
         diagnostic: {$ref: '#/components/schemas/WorkRequestReviewDiagnostic'}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
@@ -7640,6 +7699,7 @@ components:
         review_range: {type: string}
         exhausted: {type: boolean}
         pause: {$ref: '#/components/schemas/CardReviewPause'}
+        repeat_stop: {$ref: '#/components/schemas/CardReviewRepeatStop'}
         active_turn: {type: boolean}
         current_review_block_event_id: {$ref: '#/components/schemas/UUID'}
         available_actions: {type: array, items: {type: string}}
@@ -7663,6 +7723,71 @@ components:
         pause: {$ref: '#/components/schemas/CardReviewPause'}
         budget: {$ref: '#/components/schemas/CardReviewBudget'}
         decision: {$ref: '#/components/schemas/WorkDecision'}
+    ReviewContractBoundary:
+      type: object
+      additionalProperties: false
+      required: [external_revmux_schema, native_fields, heuristic_fields, gate_authoritative]
+      properties:
+        external_revmux_schema: {type: string}
+        native_fields: {type: array, items: {type: string}}
+        heuristic_fields: {type: array, items: {type: string}}
+        gate_authoritative: {type: boolean}
+        findings_truncated: {type: boolean}
+    ReviewContractCheckFact:
+      type: object
+      additionalProperties: false
+      required: [check_id, verifier_profile, state, attempt]
+      properties:
+        check_id: {type: string}
+        verifier_profile: {type: string}
+        state: {type: string}
+        attempt: {type: integer, minimum: 1}
+        exit_code: {type: integer, nullable: true}
+        summary: {type: string}
+        revision: {type: string}
+    CardReviewRepeatFindingMatch:
+      type: object
+      additionalProperties: false
+      required: [cause_key]
+      properties:
+        finding_id: {type: string}
+        prior_finding_id: {type: string}
+        file: {type: string}
+        title: {type: string}
+        cause_key: {type: string}
+    CardReviewRepeatStop:
+      type: object
+      additionalProperties: false
+      required: [stop_id, request_id, card_id, review_id, prior_review_id, result_version, prior_result_version, head_revision, state, fingerprint_version, cause_keys, cause_summary, matched_findings, verified_controls, next_step, created_at]
+      properties:
+        stop_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        prior_review_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        prior_result_version: {type: integer, format: int64, minimum: 1}
+        head_revision: {type: string}
+        state: {type: string, enum: [active, cleared]}
+        fingerprint_version: {type: string}
+        cause_keys: {type: array, items: {type: string}}
+        cause_summary: {type: string}
+        matched_findings: {type: array, items: {$ref: '#/components/schemas/CardReviewRepeatFindingMatch'}}
+        verified_controls: {type: array, items: {$ref: '#/components/schemas/ReviewContractCheckFact'}}
+        next_step: {type: string}
+        block_event_id: {$ref: '#/components/schemas/UUID'}
+        created_at: {type: string, format: date-time}
+        cleared_at: {type: string, format: date-time}
+        cleared_by: {type: string}
+        clear_reason: {type: string}
+    CardReviewRepeatClearResult:
+      type: object
+      additionalProperties: false
+      required: [cleared, stop, budget]
+      properties:
+        cleared: {type: boolean}
+        stop: {$ref: '#/components/schemas/CardReviewRepeatStop'}
+        budget: {$ref: '#/components/schemas/CardReviewBudget'}
     CardReviewPauseClearResult:
       type: object
       additionalProperties: false

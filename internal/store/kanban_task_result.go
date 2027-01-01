@@ -111,7 +111,7 @@ func loadKanbanCardReviewsAndChecksForReqTx(
 	if mr := projectMaxRounds[req.ProjectID]; mr > 0 {
 		policy = &ReviewPolicy{MaxRounds: mr}
 	}
-	for cid := range e.cards[req.ID] {
+	for cid, card := range e.cards[req.ID] {
 		history := byCard[cid]
 		if len(history) > 0 {
 			latest := history[len(history)-1]
@@ -123,7 +123,11 @@ func loadKanbanCardReviewsAndChecksForReqTx(
 			}
 		}
 		if !domain.IsRequestClosed(req.State) {
-			sum, bErr := buildKanbanCardReviewBudgetSummaryTx(ctx, tx, req, cid, history, policy)
+			var latestResVer int64
+			if st, hasSt := e.cardResultStates[cid]; hasSt {
+				latestResVer = st.LatestResultVersion
+			}
+			sum, bErr := buildKanbanCardReviewBudgetSummaryTx(ctx, tx, req, cid, card, latestResVer, history, policy)
 			if bErr != nil {
 				return bErr
 			}
@@ -155,6 +159,8 @@ func buildKanbanCardReviewBudgetSummaryTx(
 	tx *sql.Tx,
 	req domain.Request,
 	cardID string,
+	card ovCardInfo,
+	latestResVersion int64,
 	history []domain.CardReview,
 	policy *ReviewPolicy,
 ) (*domain.KanbanReviewBudgetSummary, error) {
@@ -177,18 +183,35 @@ func buildKanbanCardReviewBudgetSummaryTx(
 	if err != nil {
 		return nil, err
 	}
-	if !req.ReviewRequired && consumed == 0 && grantedExtra == 0 && pause == nil {
+	repeatStop, err := loadActiveCardReviewRepeatStopTx(ctx, tx, cardID)
+	if err != nil {
+		return nil, err
+	}
+	cardReviewRequired := req.ReviewRequired && (card.deliverableKind == "" || card.deliverableKind == domain.DeliverableKindGit)
+	if !cardReviewRequired && consumed == 0 && grantedExtra == 0 && pause == nil && repeatStop == nil {
 		return nil, nil
 	}
+	passedCurrent := latestResVersion > 0 &&
+		card.revision != "" &&
+		card.reviewStatus != domain.CardReviewStatusReworkRequested &&
+		card.reviewStatus != domain.CardReviewStatusReverifyRequired &&
+		latestReviewPassedForCandidate(history, latestResVersion, card.revision)
 	sum := &domain.KanbanReviewBudgetSummary{
-		ConsumedRounds:       consumed,
-		EffectiveMaxRounds:   effectiveMax,
-		OwnerGrantsRemaining: max(0, domain.MaxOwnerReviewExtraRounds-grantedExtra),
-		Exhausted:            consumed >= effectiveMax,
+		ReviewRequired:         &cardReviewRequired,
+		ConsumedRounds:         consumed,
+		EffectiveMaxRounds:     effectiveMax,
+		OwnerGrantsRemaining:   max(0, domain.MaxOwnerReviewExtraRounds-grantedExtra),
+		Exhausted:              consumed >= effectiveMax,
+		CurrentCandidatePassed: &passedCurrent,
 	}
 	if pause != nil {
 		sum.PauseMode = pause.Mode
 		sum.PausedReviewID = pause.ReviewID
+	}
+	if repeatStop != nil {
+		sum.RepeatStopActive = true
+		sum.RepeatStopID = repeatStop.StopID
+		sum.RepeatStopCause = repeatStop.CauseSummary
 	}
 	return sum, nil
 }

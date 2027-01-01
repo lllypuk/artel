@@ -178,25 +178,32 @@ type statusCardRow struct {
 }
 
 type statusRequestRow struct {
-	requestID       string
-	shortID         int64
-	projectName     string
-	goal            string
-	protocolVersion string
-	taskProgress    *domain.RequestTaskProgress
-	stages          []string
-	cardCount       int
-	cards           []statusCardRow
-	openQuestions   int
-	planApproval    *domain.RequestPlanApproval
-	activeReview    *store.OverviewReview
-	latestReview    *store.OverviewReview
-	reviewBudget    *domain.KanbanReviewBudgetSummary
-	requestBlocked  bool
-	requestBlocker  *store.KanbanBlocker
-	blockedTechOp   *domain.KanbanTechOpSummary
-	directMode      bool
-	responsibleRole string
+	requestID                string
+	shortID                  int64
+	projectName              string
+	goal                     string
+	protocolVersion          string
+	requestState             string
+	closedExternal           bool
+	externalCompRecorded     bool
+	externalCompRev          string
+	hasAcceptedCard          bool
+	hasUnacceptedCard        bool
+	taskProgress             *domain.RequestTaskProgress
+	stages                   []string
+	cardCount                int
+	cards                    []statusCardRow
+	openQuestions            int
+	planApproval             *domain.RequestPlanApproval
+	activeReview             *store.OverviewReview
+	latestReview             *store.OverviewReview
+	hasActiveCandidateReview bool
+	reviewBudget             *domain.KanbanReviewBudgetSummary
+	requestBlocked           bool
+	requestBlocker           *store.KanbanBlocker
+	blockedTechOp            *domain.KanbanTechOpSummary
+	directMode               bool
+	responsibleRole          string
 }
 
 func aggregateStatusRequests(tasks []store.KanbanTaskItem, connSuffix string) []statusRequestRow {
@@ -208,14 +215,18 @@ func aggregateStatusRequests(tasks []store.KanbanTaskItem, connSuffix string) []
 			idx = len(rows)
 			byReq[t.RequestID] = idx
 			rows = append(rows, statusRequestRow{
-				requestID:       t.RequestID,
-				shortID:         t.RequestShortID,
-				projectName:     tui.SanitizeInline(t.ProjectName),
-				goal:            tui.SanitizeInline(t.RequestGoal),
-				protocolVersion: t.ProtocolVersion,
-				taskProgress:    t.RequestTaskProgress,
-				directMode:      t.ExecutionMode == domain.ExecutionModeDirect,
-				responsibleRole: t.ResponsibleRole,
+				requestID:            t.RequestID,
+				shortID:              t.RequestShortID,
+				projectName:          tui.SanitizeInline(t.ProjectName),
+				goal:                 tui.SanitizeInline(t.RequestGoal),
+				protocolVersion:      t.ProtocolVersion,
+				requestState:         t.RequestState,
+				closedExternal:       t.ClosedExternal || t.RequestState == domain.RequestClosedExternal,
+				externalCompRecorded: t.ExternalCompletionRecorded,
+				externalCompRev:      t.ExternalCompletionRevision,
+				taskProgress:         t.RequestTaskProgress,
+				directMode:           t.ExecutionMode == domain.ExecutionModeDirect,
+				responsibleRole:      t.ResponsibleRole,
 			})
 		}
 		r := &rows[idx]
@@ -229,6 +240,11 @@ func mergeStatusTaskIntoRequestRow(r *statusRequestRow, t store.KanbanTaskItem, 
 	mergeStatusTaskReviewAndBlockerState(r, t)
 	if t.Kind == "card" {
 		r.cardCount++
+		if t.CardReviewStatus == domain.CardReviewStatusAccepted || (t.CardStage != nil && *t.CardStage == "done") {
+			r.hasAcceptedCard = true
+		} else {
+			r.hasUnacceptedCard = true
+		}
 		if t.CardShortID > 0 {
 			title := tui.SanitizeInline(t.Title)
 			if title == "" && t.CardTitle != nil {
@@ -261,8 +277,20 @@ func mergeStatusTaskReviewAndBlockerState(r *statusRequestRow, t store.KanbanTas
 	if t.RequestBlocked {
 		r.requestBlocked = true
 	}
+	if t.ClosedExternal || t.RequestState == domain.RequestClosedExternal {
+		r.closedExternal = true
+	}
+	if t.ExternalCompletionRecorded {
+		r.externalCompRecorded = true
+		if t.ExternalCompletionRevision != "" {
+			r.externalCompRev = t.ExternalCompletionRevision
+		}
+	}
 	if t.RequestBlocker != nil && r.requestBlocker == nil {
 		r.requestBlocker = t.RequestBlocker
+	}
+	if isActiveCandidateReviewTechOp(t.ActiveTechOp) {
+		r.hasActiveCandidateReview = true
 	}
 	if domain.ProtocolUsesTaskResult(t.ProtocolVersion) {
 		return
@@ -346,6 +374,10 @@ func isUnambiguousACPExecutorBlock(b *store.KanbanBlocker) bool {
 }
 
 func formatStatusCardStopHint(t store.KanbanTaskItem, connSuffix string) string {
+	if domain.ProtocolUsesTaskResult(t.ProtocolVersion) && t.CardID != nil && *t.CardID != "" &&
+		t.ReviewBudget != nil && t.ReviewBudget.RepeatStopActive {
+		return formatTaskResultCardReviewBudgetHint(t, *t.CardID, connSuffix)
+	}
 	if isStoppedTechOp(t.ActiveTechOp) {
 		codePart := ""
 		if t.ActiveTechOp.ErrorCode != "" {
@@ -369,28 +401,94 @@ func formatStatusCardStopHint(t store.KanbanTaskItem, connSuffix string) string 
 	return ""
 }
 
-func formatTaskResultCardStopHint(t store.KanbanTaskItem, cardID, connSuffix string) string {
-	if t.ReviewBudget != nil && (t.ReviewBudget.Exhausted || t.ReviewBudget.PauseMode != "") {
-		rb := t.ReviewBudget
-		state := "лимит исчерпан"
-		switch rb.PauseMode {
-		case domain.ReviewPauseModePaused:
-			state = "на паузе"
-		case domain.ReviewPauseModeLocalRework:
-			state = "локальная доработка"
+func isTaskResultAwaitingMRPublish(t store.KanbanTaskItem) bool {
+	return domain.ProtocolUsesTaskResult(t.ProtocolVersion) &&
+		t.CardResultState != nil &&
+		t.CardResultState.AcceptanceState == domain.CardAcceptanceStateAccepted &&
+		t.CardResultState.DeliveryTarget == domain.DeliveryTargetMR &&
+		t.CardResultState.PublicationState != domain.CardPublicationStatePublished
+}
+
+func isReviewBudgetMandatory(rb *domain.KanbanReviewBudgetSummary) bool {
+	return rb != nil && (rb.ReviewRequired == nil || *rb.ReviewRequired)
+}
+
+func isLatestReviewPassedForCurrentCandidate(t store.KanbanTaskItem) bool {
+	if t.ReviewBudget != nil && t.ReviewBudget.CurrentCandidatePassed != nil {
+		return *t.ReviewBudget.CurrentCandidatePassed
+	}
+	if t.LatestReview == nil || t.LatestReview.State != domain.RequestReviewPassed {
+		return false
+	}
+	if domain.ProtocolUsesTaskResult(t.ProtocolVersion) &&
+		t.LatestReview.Revision != "" && t.CardRevision != "" &&
+		t.LatestReview.Revision != t.CardRevision {
+		return false
+	}
+	return true
+}
+
+func formatTaskResultCardReviewBudgetHint(t store.KanbanTaskItem, cardID, connSuffix string) string {
+	rb := t.ReviewBudget
+	if rb == nil {
+		return ""
+	}
+	if rb.RepeatStopActive {
+		cause := tui.Truncate(tui.SanitizeInline(rb.RepeatStopCause), 120)
+		if cause == "" {
+			cause = "повтор замечания"
 		}
-		return fmt.Sprintf("ревью задачи %d/%d · %s · осталось грантов: %d · бюджет: artelctl requests review-budget --request %s --card %s%s",
-			rb.ConsumedRounds, rb.EffectiveMaxRounds, state, rb.OwnerGrantsRemaining, t.RequestID, cardID, connSuffix)
+		return fmt.Sprintf("остановка ревью задачи #%d (%d/%d · повтор причины: %s) · не принята · адресат: владелец · artelctl requests review-budget --request %s --card %s%s (снятие: review-repeat-clear)",
+			t.DisplayShortID(), rb.ConsumedRounds, rb.EffectiveMaxRounds, cause, t.RequestID, cardID, connSuffix)
+	}
+	if rb.PauseMode == "" && (!rb.Exhausted || !isReviewBudgetMandatory(rb)) {
+		return ""
+	}
+	if rb.PauseMode == "" && (t.ActiveReview != nil || isActiveCandidateReviewTechOp(t.ActiveTechOp) || isLatestReviewPassedForCurrentCandidate(t)) {
+		return ""
+	}
+	state := "лимит исчерпан"
+	switch rb.PauseMode {
+	case domain.ReviewPauseModePaused:
+		state = "на паузе"
+	case domain.ReviewPauseModeLocalRework:
+		state = "локальная доработка"
+	}
+	acceptNote := "не принята · адресат: владелец"
+	if t.CardResultState != nil && t.CardResultState.AcceptanceState == domain.CardAcceptanceStateAccepted {
+		acceptNote = "принято, ждёт решения по ревью · адресат: владелец"
+	}
+	return fmt.Sprintf("ревью задачи %d/%d · %s · осталось грантов: %d · бюджет: artelctl requests review-budget --request %s --card %s%s · %s",
+		rb.ConsumedRounds, rb.EffectiveMaxRounds, state, rb.OwnerGrantsRemaining, t.RequestID, cardID, connSuffix, acceptNote)
+}
+
+func formatTaskResultCardStopHint(t store.KanbanTaskItem, cardID, connSuffix string) string {
+	if t.ClosedExternal || domain.IsRequestClosed(t.RequestState) {
+		return ""
+	}
+	if hint := formatTaskResultCardReviewBudgetHint(t, cardID, connSuffix); hint != "" {
+		return hint
+	}
+	if t.ActiveReview != nil {
+		return fmt.Sprintf("проверяется: ревью задачи #%d (r%d) · адресат: система", t.DisplayShortID(), t.ActiveReview.Round)
+	}
+	if isActiveCandidateReviewTechOp(t.ActiveTechOp) {
+		return fmt.Sprintf("проверяется: ревью кандидата задачи #%d (a%d) · адресат: система", t.DisplayShortID(), t.ActiveTechOp.AttemptNo)
+	}
+	if t.ActiveAcceptanceChecks || t.StageDetail == "card_check" {
+		return fmt.Sprintf("проверяется: приёмочные проверки задачи #%d · адресат: система", t.DisplayShortID())
 	}
 	if t.Blocked != nil && t.Blocked.BlockSource == domain.RequestBlockSourceReview {
-		return fmt.Sprintf("остановка: ревью задачи (%s) · диагностика: artelctl requests reviews --request %s --card %s%s",
+		return fmt.Sprintf("остановка: ревью задачи (%s) · адресат: владелец · диагностика: artelctl requests reviews --request %s --card %s%s",
 			tui.SanitizeInline(t.Blocked.BlockerKind), t.RequestID, cardID, connSuffix)
 	}
-	if t.CardResultState != nil && t.CardResultState.AcceptanceState == domain.CardAcceptanceStateAccepted &&
-		t.CardResultState.DeliveryTarget == domain.DeliveryTargetMR &&
-		t.CardResultState.PublicationState != domain.CardPublicationStatePublished {
-		return fmt.Sprintf("принято локально (v%d) · публикация MR: %s",
-			t.CardResultState.AcceptedResultVersion, tui.SanitizeInline(t.CardResultState.PublicationState))
+	if isTaskResultAwaitingMRPublish(t) {
+		addr := "владелец"
+		if t.CardResultState.PublicationState == domain.CardPublicationStatePendingPublish || t.CardResultState.PublicationState == domain.CardPublicationStatePublishing {
+			addr = "система"
+		}
+		return fmt.Sprintf("принято локально (v%d) · публикация MR: %s · адресат: %s",
+			t.CardResultState.AcceptedResultVersion, tui.SanitizeInline(t.CardResultState.PublicationState), addr)
 	}
 	if t.WaitReason == "card_dependency" {
 		if waiting := formatUnsatisfiedCardDependencies(t.CardDependencies); waiting != "" {
@@ -416,7 +514,15 @@ func formatUnsatisfiedCardDependencies(deps []store.KanbanCardDependency) string
 }
 
 func formatStatusRequestStopHints(r statusRequestRow, connSuffix string) []string {
+	if r.closedExternal || domain.IsRequestClosed(r.requestState) {
+		return nil
+	}
 	var hints []string
+	if r.externalCompRecorded {
+		revShort := tui.ShortID(tui.SanitizeInline(r.externalCompRev))
+		hints = append(hints, fmt.Sprintf("внешний результат записан (%s) · ждёт закрытия извне · адресат: владелец · artelctl requests close-external --request %s --revision %s (--block-event-id <EVT> | --expected-review-id <REV>) --reason \"<причина>\"%s",
+			revShort, r.requestID, tui.SanitizeInline(r.externalCompRev), connSuffix))
+	}
 	if r.openQuestions > 0 {
 		hints = append(hints, fmt.Sprintf("ждёт владельца: открытый вопрос (%d) · действие: artel --write%s (i/a) или artelctl requests decisions --request %s%s",
 			r.openQuestions, connSuffix, r.requestID, connSuffix))
@@ -440,13 +546,23 @@ func formatStatusRequestStopHints(r statusRequestRow, connSuffix string) []strin
 	return hints
 }
 
+func legacyAcceptedReviewPrefix(r statusRequestRow) string {
+	if domain.ProtocolUsesTaskResult(r.protocolVersion) || !r.hasAcceptedCard || r.hasUnacceptedCard {
+		return ""
+	}
+	if r.externalCompRecorded {
+		return "принято, ждёт решения по ревью · "
+	}
+	return "принято, ждёт решения по ревью (при внешней сдаче нужна фиксация внешнего результата) · "
+}
+
 func formatStatusReviewBudgetHint(r statusRequestRow, connSuffix string) string {
 	rb := r.reviewBudget
 	if rb == nil || (!rb.Exhausted && rb.PauseMode == "") {
 		return ""
 	}
 	if rb.PauseMode == "" {
-		if r.activeReview != nil || (r.latestReview != nil && r.latestReview.State == domain.RequestReviewPassed) {
+		if r.activeReview != nil || r.hasActiveCandidateReview || (r.latestReview != nil && r.latestReview.State == domain.RequestReviewPassed) {
 			return ""
 		}
 		// When an active review-limit block is already displayed above and no pause
@@ -457,16 +573,17 @@ func formatStatusReviewBudgetHint(r statusRequestRow, connSuffix string) string 
 			return ""
 		}
 	}
+	legacyAcceptedPrefix := legacyAcceptedReviewPrefix(r)
 	switch rb.PauseMode {
 	case domain.ReviewPauseModePaused:
-		return fmt.Sprintf("ревью %d/%d · на паузе · осталось грантов: %d · ждёт владельца · бюджет: artelctl requests review-budget --request %s%s",
-			rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
+		return fmt.Sprintf("%sревью %d/%d · на паузе · осталось грантов: %d · ждёт владельца · бюджет: artelctl requests review-budget --request %s%s",
+			legacyAcceptedPrefix, rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
 	case domain.ReviewPauseModeLocalRework:
-		return fmt.Sprintf("ревью %d/%d · локальная доработка · осталось грантов: %d · бюджет: artelctl requests review-budget --request %s%s",
-			rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
+		return fmt.Sprintf("%sревью %d/%d · локальная доработка · осталось грантов: %d · бюджет: artelctl requests review-budget --request %s%s · адресат: владелец",
+			legacyAcceptedPrefix, rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
 	default:
-		return fmt.Sprintf("ревью %d/%d · лимит исчерпан · осталось грантов: %d · бюджет и продолжение: artelctl requests review-budget --request %s%s",
-			rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
+		return fmt.Sprintf("%sревью %d/%d · лимит исчерпан · осталось грантов: %d · бюджет и продолжение: artelctl requests review-budget --request %s%s · адресат: владелец",
+			legacyAcceptedPrefix, rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
 	}
 }
 
@@ -503,11 +620,11 @@ func formatStatusRequestBlockerHint(r statusRequestRow, connSuffix string) strin
 			}
 		}
 		if limitReached {
-			return fmt.Sprintf("остановка: финальное ревью (%s)%s · бюджет и продолжение: artelctl requests review-budget --request %s%s (новая ревизия: review-continue)",
-				tui.SanitizeInline(b.BlockerKind), reasonSuffix, r.requestID, connSuffix)
+			return fmt.Sprintf("%sостановка: финальное ревью (%s)%s · бюджет и продолжение: artelctl requests review-budget --request %s%s (новая ревизия: review-continue) · адресат: владелец",
+				legacyAcceptedReviewPrefix(r), tui.SanitizeInline(b.BlockerKind), reasonSuffix, r.requestID, connSuffix)
 		}
-		return fmt.Sprintf("остановка: финальное ревью (%s)%s · диагностика: artelctl requests reviews --request %s%s",
-			tui.SanitizeInline(b.BlockerKind), reasonSuffix, r.requestID, connSuffix)
+		return fmt.Sprintf("%sостановка: финальное ревью (%s)%s · диагностика: artelctl requests reviews --request %s%s · адресат: владелец",
+			legacyAcceptedReviewPrefix(r), tui.SanitizeInline(b.BlockerKind), reasonSuffix, r.requestID, connSuffix)
 	case domain.RequestBlockSourceAcceptanceCheck:
 		return fmt.Sprintf("остановка: приёмочные проверки (%s) · диагностика: artelctl requests checks --request %s%s",
 			tui.SanitizeInline(b.BlockerKind), r.requestID, connSuffix)
@@ -600,7 +717,28 @@ func printStatusTextWithConn(out io.Writer, report store.KanbanTasksReport, scop
 	return 0
 }
 
+func isActiveTechOp(op *domain.KanbanTechOpSummary) bool {
+	return op != nil && (op.Status == domain.TechOpStatusQueued || op.Status == domain.TechOpStatusRunning)
+}
+
+func isActiveCandidateReviewTechOp(op *domain.KanbanTechOpSummary) bool {
+	return isActiveTechOp(op) && op.Kind == domain.TechOpKindCandidateReview
+}
+
+func isTaskChecking(t store.KanbanTaskItem) bool {
+	return !domain.IsRequestClosed(t.RequestState) &&
+		(t.ActiveReview != nil || isActiveTechOp(t.ActiveTechOp) || t.ActiveAcceptanceChecks || t.StageDetail == "card_check" || t.StageDetail == "final_check")
+}
+
 func statusStageLabelRU(t store.KanbanTaskItem) string {
+	switch {
+	case t.ClosedExternal || t.BoardStage == "closed_external" || t.RequestState == domain.RequestClosedExternal:
+		return "закрыто внешне"
+	case isTaskChecking(t):
+		return "проверяется"
+	case isTaskResultAwaitingMRPublish(t):
+		return "ждёт MR"
+	}
 	switch t.BoardStage {
 	case "waiting":
 		return "ожидание"
@@ -614,8 +752,6 @@ func statusStageLabelRU(t store.KanbanTaskItem) string {
 		return "поставка"
 	case "done":
 		return "готово"
-	case "closed_external":
-		return "закрыт извне"
 	case "rejected":
 		return "отклонён"
 	default:

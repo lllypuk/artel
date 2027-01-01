@@ -32,6 +32,7 @@ const runUsageText = `Использование: artel run [флаги] "Тек
 
 Флаги:
   --team                 Использовать режим coordinator (требует профиль координатора в проекте)
+  --review-policy POLICY Политика ревью (strict по умолчанию | mvp только с --team / task_result_v1)
   --root PATH            Каталог Git-репозитория (по умолчанию текущий каталог)
   --endpoint URL         Адрес локального arteld
   --token-file PATH      Файл токена владельца
@@ -51,6 +52,8 @@ const runUsageText = `Использование: artel run [флаги] "Тек
 
 type runTaskOptions struct {
 	team                   bool
+	reviewPolicy           string
+	hasReviewPolicy        bool
 	root                   string
 	endpoint               string
 	tokenFile              string
@@ -91,6 +94,7 @@ func parseRunTaskArgs(args []string, out io.Writer) (runTaskOptions, bool, int, 
 	fs := flag.NewFlagSet("artel run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&opts.team, "team", false, "coordinator mode")
+	fs.StringVar(&opts.reviewPolicy, "review-policy", "", "explicit review policy (strict|mvp; mvp requires --team)")
 	fs.StringVar(&opts.root, "root", "", "git repository directory")
 	fs.StringVar(&opts.endpoint, "endpoint", opts.endpoint, "local daemon URL")
 	fs.StringVar(&opts.tokenFile, "token-file", opts.tokenFile, "owner token file")
@@ -112,7 +116,8 @@ func parseRunTaskArgs(args []string, out io.Writer) (runTaskOptions, bool, int, 
 	reordered := reorderFlags(args,
 		map[string]bool{"team": true, "non-interactive": true},
 		map[string]bool{
-			"root": true, "endpoint": true, "token-file": true, "data-dir": true,
+			"review-policy": true,
+			"root":          true, "endpoint": true, "token-file": true, "data-dir": true,
 			"acp-config": true, "arteld": true, "listen": true,
 			"developer": true, "coordinator": true, "review-mode": true, "review": true,
 			"delivery-checks": true,
@@ -129,6 +134,8 @@ func parseRunTaskArgs(args []string, out io.Writer) (runTaskOptions, bool, int, 
 			opts.listenExplicit = true
 		case "review-mode":
 			opts.hasReviewMode = true
+		case "review-policy":
+			opts.hasReviewPolicy = true
 		}
 	})
 	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
@@ -167,8 +174,20 @@ func validateRunTaskOptions(opts *runTaskOptions) string {
 	if opts.expectedHead != "" && !isHexRevision(opts.expectedHead) {
 		return "--expected-head должен быть полным SHA коммита"
 	}
+	return validateRunPolicyOptions(opts)
+}
+
+func validateRunPolicyOptions(opts *runTaskOptions) string {
 	if opts.hasReviewMode && !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return "--review-mode должен быть revmux или coordinator"
+	}
+	if opts.hasReviewPolicy {
+		if opts.reviewPolicy != domain.RequestReviewPolicyStrict && opts.reviewPolicy != domain.RequestReviewPolicyMVP {
+			return "--review-policy должен быть strict или mvp"
+		}
+		if opts.reviewPolicy == domain.RequestReviewPolicyMVP && !opts.team {
+			return "--review-policy mvp требует --team (протокол task_result_v1)"
+		}
 	}
 	if opts.expectedProjectVersion < 0 {
 		return "--expected-project-version должен быть положительным целым"
@@ -691,6 +710,9 @@ func buildRunRecoveryFlags(opts runTaskOptions, createKey, projID, expectedHead 
 	if opts.team {
 		flags = append(flags, "--team")
 	}
+	if opts.hasReviewPolicy {
+		flags = append(flags, "--review-policy", shellQuote(opts.reviewPolicy))
+	}
 	if opts.hasReviewMode {
 		flags = append(flags, "--review-mode", shellQuote(opts.reviewMode))
 	}
@@ -742,6 +764,9 @@ func submitRunRequest(ctx context.Context, client *artelClient, proj app.Project
 		"goal":           opts.goal,
 		"execution_mode": execMode,
 		"expected_head":  expectedHead,
+	}
+	if opts.hasReviewPolicy {
+		payload["review_policy"] = opts.reviewPolicy
 	}
 	if projVer > 0 {
 		payload["expected_project_version"] = projVer

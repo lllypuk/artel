@@ -478,6 +478,8 @@ func mapRevmuxToTechOpFinish(res revmuxrun.RunResult, budgetSpent bool, profileN
 		fin.ErrorCode = "review_failed"
 		fin.Summary = fmt.Sprintf("candidate review found %d gating finding(s)", res.GatingCount)
 		fin.Findings = convertRevmuxFindingsToTechOp(res.Findings)
+		fin.GatingCount = res.GatingCount
+		fin.FindingsTruncated = res.FindingsTruncated
 	case revmuxrun.OutcomeDegraded:
 		fin.Status = domain.TechOpStatusFailed
 		fin.Degraded = true
@@ -531,6 +533,10 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 		budgetClaimLost  atomic.Bool
 		budgetPersistErr error
 	)
+	baseRevision := claimed.Workspace.BaseRevision
+	if claimed.BaseRevision != "" {
+		baseRevision = claimed.BaseRevision
+	}
 	res := runRevmux(reviewCtx, buildRevmuxRunConfig(prep.cfg, timeout), revmuxrun.RunInput{
 		BeforeCommand: w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
 		BeforeReviewLaunch: func(launchCtx context.Context) error {
@@ -549,20 +555,23 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 			budgetSpent.Store(true)
 			return nil
 		},
-		RequestID:      claimed.Op.RequestID,
-		Branch:         claimed.Workspace.Branch,
-		BaseRevision:   claimed.Workspace.BaseRevision,
-		HeadRevision:   claimed.Op.Revision,
-		RevmuxTask:     prep.taskSlug,
-		RevmuxRun:      fmt.Sprintf("a%02d", claimed.Op.AttemptNo),
-		Profile:        prep.profileName,
-		MaxRounds:      max(policy.MaxReviewRounds, claimed.EffectiveMaxReviewRounds),
-		Workdir:        prep.workdir,
-		ReviewsRoot:    prep.reviewsRoot,
-		ProtectedRoots: prep.protectedRoots,
-		Goal:           claimed.Request.Goal,
-		Verification:   "candidate_review tech op",
-		CleanupLock:    lock,
+		RequestID:         claimed.Op.RequestID,
+		Branch:            claimed.Workspace.Branch,
+		BaseRevision:      baseRevision,
+		HeadRevision:      claimed.Op.Revision,
+		RevmuxTask:        prep.taskSlug,
+		RevmuxRun:         fmt.Sprintf("a%02d", claimed.Op.AttemptNo),
+		Profile:           prep.profileName,
+		MaxRounds:         max(policy.MaxReviewRounds, claimed.EffectiveMaxReviewRounds),
+		Workdir:           prep.workdir,
+		ReviewsRoot:       prep.reviewsRoot,
+		ProtectedRoots:    prep.protectedRoots,
+		Goal:              claimed.Request.Goal,
+		ReviewPolicy:      claimed.Request.EffectiveReviewPolicy(),
+		TaskContract:      claimed.TaskContract,
+		IsCandidateReview: true,
+		Verification:      "candidate_review tech op",
+		CleanupLock:       lock,
 	})
 	if reviewErr := errors.Join(reviewCleanupPendingErr(res), dispatchErr, budgetPersistErr); reviewErr != nil {
 		return reviewErr

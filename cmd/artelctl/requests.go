@@ -23,42 +23,43 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":           {"POST", "", "project_id protocol_version goal execution_mode delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
-	"list":             {"GET", "", "project_id after limit"},
-	"show":             {"GET", "/{request}", ""},
-	"follow-up":        {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
-	"chain":            {"GET", "/{request}/chain", ""},
-	"start":            {"POST", "/{request}/start", ""},
-	"close":            {"POST", "/{request}/close", "revision verification summary card_versions"},
-	"request-review":   {"POST", "/{request}/reviews", "revision verification card_versions retry_of review_scope"},
-	"review-continue":  {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id expected_pause_id expected_result_version review_scope decision_id choice responder_kind"},
-	"review-pause":     {"POST", "/{request}/reviews/pause", "mode expected_review_id reason expected_block_event_id expected_pause_id decision_id choice responder_kind"},
-	"review-resume":    {"DELETE", "/{request}/reviews/pause", "expected_pause_id"},
-	"review-budget":    {"GET", "/{request}/reviews/budget", ""},
-	"reviews":          {"GET", "/{request}/reviews", "after limit"},
-	"review":           {"GET", "/{request}/reviews/{review}", ""},
-	"checks":           {"GET", "/{request}/checks", "after limit waivers_after waivers_limit revision"},
-	"run-checks":       {"POST", "/{request}/checks/run", "revision card_versions"},
-	"waive-check":      {"POST", "/{request}/checks/{check}/waive", "criteria_version revision scope reason"},
-	"result":           {"GET", "/{request}/result", ""},
-	"credential":       {"GET", "/{request}/credentials/{participant}", ""},
-	"add-card":         {"POST", "/{request}/cards", "title depends_on consultation subject expected_result deliverable_kind delivery_target acceptance_criteria verification_method"},
-	"cards":            {"GET", "/{request}/cards", "after limit"},
-	"card":             {"GET", "/{request}/cards/{card}", ""},
-	"card-results":     {"GET", "/{request}/cards/{card}/results", "after limit version"},
-	"approve-card":     {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
-	"move":             {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action evidence artifact_content artifact_media_type"},
-	"submit-candidate": {"POST", "/{request}/cards/{card}/submit-candidate", "expected_version summary"},
-	"switch-executor":  {"POST", "/{request}/switch-executor", "profile version role card_id expected_block_event_id"},
-	"transitions":      {"GET", "/{request}/cards/{card}/transitions", "after limit"},
-	"message":          {"POST", "/{request}/channel", "recipient text responder_kind"},
-	"channel":          {"GET", "/{request}/channel", "after limit"},
-	"ask":              {"POST", "/{request}/decisions", "question scope options recommendation review_id"},
-	"decisions":        {"GET", "/{request}/decisions", "after limit"},
-	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
+	"create":              {"POST", "", "project_id protocol_version review_policy goal execution_mode delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
+	"list":                {"GET", "", "project_id after limit"},
+	"show":                {"GET", "/{request}", ""},
+	"follow-up":           {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	"chain":               {"GET", "/{request}/chain", ""},
+	"start":               {"POST", "/{request}/start", ""},
+	"close":               {"POST", "/{request}/close", "revision verification summary card_versions"},
+	"request-review":      {"POST", "/{request}/reviews", "revision verification card_versions retry_of review_scope"},
+	"review-continue":     {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id expected_pause_id expected_result_version review_scope decision_id choice responder_kind"},
+	"review-pause":        {"POST", "/{request}/reviews/pause", "mode expected_review_id reason expected_block_event_id expected_pause_id decision_id choice responder_kind"},
+	"review-resume":       {"DELETE", "/{request}/reviews/pause", "expected_pause_id"},
+	"review-repeat-clear": {"POST", "/{request}/cards/{card}/reviews/repeat-stop/clear", "expected_stop_id expected_review_id expected_result_version expected_block_event_id reason"},
+	"review-budget":       {"GET", "/{request}/reviews/budget", ""},
+	"reviews":             {"GET", "/{request}/reviews", "after limit"},
+	"review":              {"GET", "/{request}/reviews/{review}", ""},
+	"checks":              {"GET", "/{request}/checks", "after limit waivers_after waivers_limit revision"},
+	"run-checks":          {"POST", "/{request}/checks/run", "revision card_versions"},
+	"waive-check":         {"POST", "/{request}/checks/{check}/waive", "criteria_version revision scope reason"},
+	"result":              {"GET", "/{request}/result", ""},
+	"credential":          {"GET", "/{request}/credentials/{participant}", ""},
+	"add-card":            {"POST", "/{request}/cards", "title depends_on consultation subject expected_result deliverable_kind delivery_target acceptance_criteria verification_method manual_fallback exclusions"},
+	"cards":               {"GET", "/{request}/cards", "after limit"},
+	"card":                {"GET", "/{request}/cards/{card}", ""},
+	"card-results":        {"GET", "/{request}/cards/{card}/results", "after limit version"},
+	"approve-card":        {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
+	"move":                {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action evidence artifact_content artifact_media_type"},
+	"submit-candidate":    {"POST", "/{request}/cards/{card}/submit-candidate", "expected_version summary"},
+	"switch-executor":     {"POST", "/{request}/switch-executor", "profile version role card_id expected_block_event_id"},
+	"transitions":         {"GET", "/{request}/cards/{card}/transitions", "after limit"},
+	"message":             {"POST", "/{request}/channel", "recipient text responder_kind"},
+	"channel":             {"GET", "/{request}/channel", "after limit"},
+	"ask":                 {"POST", "/{request}/decisions", "question scope options recommendation review_id"},
+	"decisions":           {"GET", "/{request}/decisions", "after limit"},
+	"answer":              {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|review-continue|review-pause|review-resume|review-budget|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|card-results|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|review-continue|review-pause|review-resume|review-repeat-clear|review-budget|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|card-results|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -152,6 +153,10 @@ func (c *requestCLI) setEnumPostField(field, value string) (bool, error) {
 		if value != domain.RequestProtocolReviewFlow && value != domain.RequestProtocolTaskResult {
 			return true, errors.New("invalid protocol (expected review_flow_v1 or task_result_v1)")
 		}
+	case "review_policy":
+		if value != domain.RequestReviewPolicyStrict && value != domain.RequestReviewPolicyMVP {
+			return true, errors.New("invalid review-policy (expected strict or mvp)")
+		}
 	case "execution_mode":
 		if value == "" || !domain.ValidExecutionMode(value) {
 			return true, errors.New("invalid mode (expected coordinator or direct)")
@@ -199,9 +204,9 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 		}
 		existing, _ := c.body[field].([]domain.AcceptanceCheckSpec)
 		c.body[field] = append(existing, spec)
-	case "subject", "expected_result", "deliverable_kind", "delivery_target", "acceptance_criteria", "verification_method":
+	case "subject", "expected_result", "deliverable_kind", "delivery_target", "acceptance_criteria", "verification_method", "manual_fallback", "exclusions":
 		return c.setTaskSpecPostField(field, value)
-	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id", "expected_review_id", "expected_pause_id", "decision_id", "review_id":
+	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id", "expected_review_id", "expected_pause_id", "expected_stop_id", "decision_id", "review_id":
 		if value == "" {
 			return errors.New("non-empty value required")
 		}
@@ -552,6 +557,12 @@ func printReviewMutationReceipt(command string, data json.RawMessage, key string
 			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key), true
 		}
 		return printCommittedResult(out, errOut, "requests", string(data), cleared.PauseID, key), true
+	case "review-repeat-clear":
+		var cleared domain.CardReviewRepeatClearResult
+		if err := json.Unmarshal(data, &cleared); err != nil || !cleared.Cleared || !validCanonicalID(cleared.Stop.StopID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key), true
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), cleared.Stop.StopID, key), true
 	default:
 		return 0, false
 	}

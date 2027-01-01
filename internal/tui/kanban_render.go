@@ -576,6 +576,77 @@ func formatTaskTerminalPrimaryLine(item store.KanbanTaskItem, fetchedAt, now tim
 	}
 }
 
+func formatTaskBlockedPrimaryLine(item store.KanbanTaskItem) (string, string) {
+	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
+		return fmt.Sprintf("Остановка ревью (повтор %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
+	}
+	if item.ReviewBudget != nil && item.ReviewBudget.Exhausted && item.Blocked.BlockSource == domain.RequestBlockSourceReview {
+		return fmt.Sprintf("Блок (ревью %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
+	}
+	return fmt.Sprintf("Блок (%s): %s", shortRoleRU(item.Blocked.Role), blockerKindRU(item.Blocked.BlockerKind)), ansiRed
+}
+
+func formatTaskAcceptedPrimaryLine(item store.KanbanTaskItem) (string, string, bool) {
+	st := item.CardResultState
+	if st == nil || st.AcceptanceState != domain.CardAcceptanceStateAccepted {
+		return "", "", false
+	}
+	if st.DeliveryTarget == domain.DeliveryTargetMR && st.PublicationState != domain.CardPublicationStatePublished {
+		return fmt.Sprintf("Принято (v%d) · ждёт MR", st.AcceptedResultVersion), ansiCyan, true
+	}
+	if item.BoardStage == "done" && st.AcceptedResultVersion > 0 {
+		return fmt.Sprintf("Принято (v%d) · локально", st.AcceptedResultVersion), ansiBoldGrn, true
+	}
+	return "", "", false
+}
+
+func isActiveKanbanTechOp(op *domain.KanbanTechOpSummary) bool {
+	return op != nil && (op.Status == domain.TechOpStatusQueued || op.Status == domain.TechOpStatusRunning)
+}
+
+func isActiveKanbanCandidateReviewOp(op *domain.KanbanTechOpSummary) bool {
+	return isActiveKanbanTechOp(op) && op.Kind == domain.TechOpKindCandidateReview
+}
+
+func isItemChecking(item store.KanbanTaskItem) bool {
+	return !domain.IsRequestClosed(item.RequestState) &&
+		(item.ActiveReview != nil || isActiveKanbanTechOp(item.ActiveTechOp) || item.ActiveAcceptanceChecks || item.StageDetail == "card_check" || item.StageDetail == "final_check")
+}
+
+func isReviewBudgetMandatory(rb *domain.KanbanReviewBudgetSummary) bool {
+	return rb != nil && (rb.ReviewRequired == nil || *rb.ReviewRequired)
+}
+
+func isLatestReviewPassedForCurrentCandidate(item store.KanbanTaskItem) bool {
+	if item.ReviewBudget != nil && item.ReviewBudget.CurrentCandidatePassed != nil {
+		return *item.ReviewBudget.CurrentCandidatePassed
+	}
+	if item.LatestReview == nil || item.LatestReview.State != domain.RequestReviewPassed {
+		return false
+	}
+	if domain.ProtocolUsesTaskResult(item.ProtocolVersion) &&
+		item.LatestReview.Revision != "" && item.CardRevision != "" &&
+		item.LatestReview.Revision != item.CardRevision {
+		return false
+	}
+	return true
+}
+
+func isItemReviewBudgetAwaitingOwner(item store.KanbanTaskItem) bool {
+	rb := item.ReviewBudget
+	if rb == nil {
+		return false
+	}
+	if rb.RepeatStopActive || rb.PauseMode != "" {
+		return true
+	}
+	return rb.Exhausted &&
+		isReviewBudgetMandatory(rb) &&
+		item.ActiveReview == nil &&
+		!isActiveKanbanCandidateReviewOp(item.ActiveTechOp) &&
+		!isLatestReviewPassedForCurrentCandidate(item)
+}
+
 func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
 	if line, style, ok := formatTaskTerminalPrimaryLine(item, fetchedAt, now); ok {
 		return line, style
@@ -584,18 +655,21 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 		return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
 	}
 	if item.Blocked != nil {
-		if item.ReviewBudget != nil && item.ReviewBudget.Exhausted && item.Blocked.BlockSource == domain.RequestBlockSourceReview {
-			return fmt.Sprintf("Блок (ревью %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
-		}
-		return fmt.Sprintf("Блок (%s): %s", shortRoleRU(item.Blocked.Role), blockerKindRU(item.Blocked.BlockerKind)), ansiRed
+		return formatTaskBlockedPrimaryLine(item)
 	}
-	if item.CardResultState != nil && item.BoardStage == "done" && item.CardResultState.AcceptedResultVersion > 0 {
-		return fmt.Sprintf("Принято (v%d)", item.CardResultState.AcceptedResultVersion), ansiBoldGrn
+	if item.ExternalCompletionRecorded && !item.ClosedExternal && !domain.IsRequestClosed(item.RequestState) {
+		return "Внешн. итог · ждёт закрытия", ansiYellow
+	}
+	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
+		return fmt.Sprintf("Остановка ревью (повтор %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
+	}
+	if line, style, ok := formatTaskAcceptedPrimaryLine(item); ok {
+		return line, style
 	}
 	if item.ActiveReview != nil {
 		return fmt.Sprintf("Ревью r%d: %s", item.ActiveReview.Round, compactReviewStateRU(item.ActiveReview.State)), ansiCyan
 	}
-	if item.ActiveTechOp != nil && (item.ActiveTechOp.Status == domain.TechOpStatusQueued || item.ActiveTechOp.Status == domain.TechOpStatusRunning) {
+	if isActiveKanbanTechOp(item.ActiveTechOp) {
 		return fmt.Sprintf("%s a%d: %s", techOpKindRU(item.ActiveTechOp.Kind), item.ActiveTechOp.AttemptNo, techOpStatusRU(item.ActiveTechOp.Status)), ansiCyan
 	}
 	if item.OpenQuestions > 0 {
@@ -640,6 +714,9 @@ func formatCardReviewPrimaryLine(item store.KanbanTaskItem) (string, string) {
 	case domain.CardReviewStatusReworkRequested:
 		return "Исправление" + roundSuffix + respSuffix, ansiYellow
 	case domain.CardReviewStatusAccepted:
+		if !domain.ProtocolUsesTaskResult(item.ProtocolVersion) && isItemAwaitingOwnerReviewDecision(item) {
+			return "Принято · ждёт ревью (Влад.)", ansiYellow
+		}
 		return "Принята" + roundSuffix + respSuffix, ansiCyan
 	case domain.CardReviewStatusReverifyRequired:
 		return "Перепроверка" + roundSuffix + respSuffix, ansiYellow
@@ -751,26 +828,54 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 }
 
 func appendTaskSecondaryReviewBadge(item store.KanbanTaskItem, parts []string, setWarn func(string)) []string {
+	if item.ExternalCompletionRecorded && !item.ClosedExternal && !domain.IsRequestClosed(item.RequestState) {
+		parts = append(parts, "[Внешн. итог]")
+		setWarn(ansiYellow)
+	}
 	if item.ActiveReview != nil && item.Running != nil {
-		return append(parts, fmt.Sprintf("[Ревью r%d]", item.ActiveReview.Round))
+		return append(parts, fmt.Sprintf("[Проверяется r%d]", item.ActiveReview.Round))
 	}
 	rb := item.ReviewBudget
-	if rb == nil || (!rb.Exhausted && rb.PauseMode == "") {
+	if rb == nil || (!rb.Exhausted && rb.PauseMode == "" && !rb.RepeatStopActive) {
 		return parts
 	}
-	switch rb.PauseMode {
-	case domain.ReviewPauseModePaused:
+	switch {
+	case rb.RepeatStopActive:
+		parts = append(parts, fmt.Sprintf("[Ревью %d/%d · повтор]", rb.ConsumedRounds, rb.EffectiveMaxRounds))
+	case rb.PauseMode == domain.ReviewPauseModePaused:
 		parts = append(parts, fmt.Sprintf("[Ревью %d/%d · пауза]", rb.ConsumedRounds, rb.EffectiveMaxRounds))
-	case domain.ReviewPauseModeLocalRework:
+	case rb.PauseMode == domain.ReviewPauseModeLocalRework:
 		parts = append(parts, fmt.Sprintf("[Ревью %d/%d · лок.]", rb.ConsumedRounds, rb.EffectiveMaxRounds))
 	default:
-		if item.ActiveReview != nil || (item.LatestReview != nil && item.LatestReview.State == domain.RequestReviewPassed) {
+		if !isReviewBudgetMandatory(rb) || item.ActiveReview != nil || isActiveKanbanCandidateReviewOp(item.ActiveTechOp) || isLatestReviewPassedForCurrentCandidate(item) {
 			return parts
 		}
 		parts = append(parts, fmt.Sprintf("[Ревью %d/%d · лимит]", rb.ConsumedRounds, rb.EffectiveMaxRounds))
 	}
 	setWarn(ansiYellow)
 	return parts
+}
+
+func isItemAwaitingOwnerReviewDecision(item store.KanbanTaskItem) bool {
+	if item.ClosedExternal || domain.IsRequestClosed(item.RequestState) || item.ActiveReview != nil || isActiveKanbanCandidateReviewOp(item.ActiveTechOp) {
+		return false
+	}
+	if isItemReviewBudgetAwaitingOwner(item) {
+		return true
+	}
+	if item.RequestBlocker != nil && item.RequestBlocker.BlockSource == domain.RequestBlockSourceReview {
+		return true
+	}
+	return false
+}
+
+func honestMRPublicationAddresseeRU(pubState string) string {
+	switch pubState {
+	case domain.CardPublicationStatePendingPublish, domain.CardPublicationStatePublishing:
+		return "система"
+	default:
+		return "владелец"
+	}
 }
 
 func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, secret string) []styledLine {
@@ -857,7 +962,7 @@ func packTaskPreviewDetailLines(details []string, width int) []string {
 
 func formatTaskPreviewStage(item store.KanbanTaskItem) string {
 	if item.ClosedExternal {
-		return "Закрыт извне"
+		return "Закрыт извне (закрыто внешне)"
 	}
 	if item.UnknownStage {
 		return "Неизвестная стадия"
@@ -901,6 +1006,45 @@ func appendTaskPreviewReviewFlowDetails(details []string, item store.KanbanTaskI
 	return details
 }
 
+func appendTaskResultPreviewHonestStatus(details []string, item store.KanbanTaskItem) []string {
+	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
+		return append(details, "остановка ревью задачи: повтор причины (не принята · адресат: владелец · review-repeat-clear)")
+	}
+	st := item.CardResultState
+	if st != nil && st.AcceptanceState == domain.CardAcceptanceStateAccepted &&
+		st.DeliveryTarget == domain.DeliveryTargetMR &&
+		st.PublicationState != domain.CardPublicationStatePublished {
+		addr := honestMRPublicationAddresseeRU(st.PublicationState)
+		return append(details, fmt.Sprintf("принято локально (v%d), ждёт публикации MR (%s · адресат: %s)",
+			st.AcceptedResultVersion, SanitizeInline(st.PublicationState), addr))
+	}
+	accepted := st != nil && st.AcceptanceState == domain.CardAcceptanceStateAccepted
+	if !accepted && isItemReviewBudgetAwaitingOwner(item) {
+		return append(details, "ждёт решения по ревью (задача не принята · адресат: владелец)")
+	}
+	return details
+}
+
+func appendTaskPreviewHonestStatusDetails(details []string, item store.KanbanTaskItem, secret string) []string {
+	if item.ClosedExternal {
+		return append(details, "статус: закрыто внешне (не done)")
+	}
+	if item.ExternalCompletionRecorded && !domain.IsRequestClosed(item.RequestState) {
+		rev := ShortID(SanitizeInline(RedactSecret(item.ExternalCompletionRevision, secret)))
+		details = append(details, fmt.Sprintf("внешний результат записан (%s) · ждёт закрытия извне (адресат: владелец)", rev))
+	}
+	if isItemChecking(item) {
+		details = append(details, "проверяется (адресат: система)")
+	}
+	if domain.ProtocolUsesTaskResult(item.ProtocolVersion) {
+		return appendTaskResultPreviewHonestStatus(details, item)
+	}
+	if item.CardReviewStatus == domain.CardReviewStatusAccepted && isItemAwaitingOwnerReviewDecision(item) {
+		return append(details, "принято, ждёт решения по ревью (адресат: владелец; при внешней сдаче нужна фиксация внешнего результата)")
+	}
+	return details
+}
+
 func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, cardRevision string, singleCardDirect bool, secret string) string {
 	revInfo := fmt.Sprintf("%s r%d (%s)", label, rv.Round, reviewStateRU(rv.State))
 	if rv.Revision != "" {
@@ -919,6 +1063,7 @@ func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Tim
 		details = append(details, "режим: direct (без координатора)")
 	}
 	details = appendTaskPreviewReviewFlowDetails(details, item, secret)
+	details = appendTaskPreviewHonestStatusDetails(details, item, secret)
 	if item.ActiveTechOp != nil {
 		details = append(details, fmt.Sprintf("тех. операция: %s a%d (%s)", techOpKindRU(item.ActiveTechOp.Kind), item.ActiveTechOp.AttemptNo, techOpStatusRU(item.ActiveTechOp.Status)))
 	}

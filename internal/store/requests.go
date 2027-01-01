@@ -54,6 +54,7 @@ type RequestInput struct {
 	CardVersions           []string                     `json:"card_versions,omitempty"`
 	ProjectID              string                       `json:"project_id,omitempty"`
 	ProtocolVersion        string                       `json:"protocol_version,omitempty"`
+	ReviewPolicy           string                       `json:"review_policy,omitempty"`
 	Goal                   string                       `json:"goal,omitempty"`
 	Title                  string                       `json:"title,omitempty"`
 	Spec                   *domain.TaskSpec             `json:"spec,omitempty"`
@@ -73,6 +74,7 @@ type RequestInput struct {
 	ExpectedBlockEventID   string                       `json:"expected_block_event_id,omitempty"`
 	ExpectedReviewID       string                       `json:"expected_review_id,omitempty"`
 	ExpectedPauseID        string                       `json:"expected_pause_id,omitempty"`
+	ExpectedStopID         string                       `json:"expected_stop_id,omitempty"`
 	ExpectedResultVersion  int64                        `json:"expected_result_version,omitempty"`
 	Mode                   string                       `json:"mode,omitempty"`
 	DecisionID             string                       `json:"decision_id,omitempty"`
@@ -258,7 +260,7 @@ func (t *requestTx) authorizeAction() error {
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
-	case "answer", "credential", "waive-check", "review-continue", "card-review-continue", "card-review-pause", "card-review-pause-clear":
+	case "answer", "credential", "waive-check", "review-continue", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-review-repeat-clear":
 		if t.Actor != domain.RequestOwner {
 			return requestDenied()
 		}
@@ -1195,6 +1197,46 @@ func (t *requestTx) validateCreateWorkspaceMode(in RequestInput) (string, error)
 	return wsMode, nil
 }
 
+func validateCreateReviewPolicy(policy, protocolVersion string) error {
+	if !domain.ValidRequestReviewPolicy(policy) {
+		return domain.Invalid("review_policy must be strict or mvp")
+	}
+	if policy == domain.RequestReviewPolicyMVP && protocolVersion != domain.RequestProtocolTaskResult {
+		return domain.Invalid("review_policy=mvp requires task_result_v1 protocol")
+	}
+	return nil
+}
+
+func (t *requestTx) persistCreateRequestRelatedState(
+	r *domain.Request,
+	in RequestInput,
+	verifiedBase *VerifiedCreateBase,
+	researchOpID string,
+	mergedChecks []domain.AcceptanceCheckSpec,
+	flowLink preparedFlowLink,
+) error {
+	if verifiedBase != nil {
+		if err := persistRequestPinnedBaseTx(t.ctx, t.tx, r.ID, verifiedBase.BaseRevision, verifiedBase.RepoCommonDir, t.now); err != nil {
+			return err
+		}
+	}
+	if err := t.persistCreateRequestPlanApproval(*r, researchOpID); err != nil {
+		return err
+	}
+	if len(mergedChecks) > 0 {
+		criteria, err := persistRequestAcceptanceCriteriaTx(t.ctx, t.tx, r.ID, r.ProjectID, mergedChecks, t.now)
+		if err != nil {
+			return err
+		}
+		r.AcceptanceCriteria = criteria
+		r.AcceptanceStatus = domain.AcceptanceStatusAwaitingChecks
+	}
+	if err := t.persistCreateRequestFlow(flowLink, r.ID); err != nil {
+		return err
+	}
+	return applyCreateRequestDeliveryLimitTx(t.ctx, t.tx, r.ID, r.ProjectID, in.DeliveryLimit, t.now)
+}
+
 func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if err := t.validateCreateRequestBasics(in); err != nil {
 		return nil, err
@@ -1231,6 +1273,9 @@ func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (a
 	if err != nil {
 		return nil, err
 	}
+	if err := validateCreateReviewPolicy(in.ReviewPolicy, protocolVersion); err != nil {
+		return nil, err
+	}
 	r := domain.Request{
 		ID:              uuid.NewV4().String(),
 		ProjectID:       in.ProjectID,
@@ -1238,6 +1283,7 @@ func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (a
 		DeliveryGoalID:  in.DeliveryGoalID,
 		FlowUnitID:      flowLink.unitID,
 		ProtocolVersion: protocolVersion,
+		ReviewPolicy:    in.ReviewPolicy,
 		State:           "todo",
 		Coordinator:     domain.Coordinator,
 		ReviewRequired:  mode == domain.ReviewModeRevmux,
@@ -1255,26 +1301,7 @@ func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (a
 		return nil, err
 	}
 	r.ShortID = shortID
-	if verifiedBase != nil {
-		if err := persistRequestPinnedBaseTx(t.ctx, t.tx, r.ID, verifiedBase.BaseRevision, verifiedBase.RepoCommonDir, t.now); err != nil {
-			return nil, err
-		}
-	}
-	if err := t.persistCreateRequestPlanApproval(r, researchOpID); err != nil {
-		return nil, err
-	}
-	if len(mergedChecks) > 0 {
-		criteria, err := persistRequestAcceptanceCriteriaTx(t.ctx, t.tx, r.ID, r.ProjectID, mergedChecks, t.now)
-		if err != nil {
-			return nil, err
-		}
-		r.AcceptanceCriteria = criteria
-		r.AcceptanceStatus = domain.AcceptanceStatusAwaitingChecks
-	}
-	if err := t.persistCreateRequestFlow(flowLink, r.ID); err != nil {
-		return nil, err
-	}
-	if err := applyCreateRequestDeliveryLimitTx(t.ctx, t.tx, r.ID, r.ProjectID, in.DeliveryLimit, t.now); err != nil {
+	if err := t.persistCreateRequestRelatedState(&r, in, verifiedBase, researchOpID, mergedChecks, flowLink); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -1449,7 +1476,7 @@ func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommi
 	case "close":
 		return t.close(in, guard)
 	case "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks",
-		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-run-checks":
+		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-review-repeat-clear", "card-run-checks":
 		return t.mutateInProgressVerificationAction(in, guard)
 	case "waive-check":
 		return t.waiveAcceptanceCheck(in)
@@ -1488,6 +1515,8 @@ func (t *requestTx) mutateInProgressVerificationAction(in RequestInput, guard *R
 		return t.pauseCardReview(in, guard)
 	case "card-review-pause-clear":
 		return t.clearCardReviewPause(in, guard)
+	case "card-review-repeat-clear":
+		return t.clearCardReviewRepeatStop(in, guard)
 	case "card-run-checks":
 		return t.runCardChecks(in, guard)
 	default:
@@ -2290,6 +2319,11 @@ func (t *requestTx) message(in RequestInput) (any, error) {
 				return nil, err
 			} else if cardPause != nil && cardPause.Mode == domain.ReviewPauseModePaused {
 				return nil, domain.Conflict("card review is paused; switch to local_rework or clear pause before messaging")
+			}
+			if repeatStop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, candidateCard); err != nil {
+				return nil, err
+			} else if repeatStop != nil {
+				return nil, domain.Conflict("card review is stopped after repeated findings; clear repeat stop via review-repeat-clear before messaging")
 			}
 		}
 	}

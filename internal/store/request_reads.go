@@ -113,7 +113,7 @@ func (t *requestTx) readSingleCard(reviewPolicy *ReviewPolicy) (domain.RequestCa
 		if bErr != nil {
 			return domain.RequestCard{}, bErr
 		}
-		if b.ReviewRequired || b.ConsumedRounds > 0 || len(b.Grants) > 0 {
+		if b.ReviewRequired || b.ConsumedRounds > 0 || len(b.Grants) > 0 || b.RepeatStop != nil {
 			c.ReviewBudget = &b
 		}
 	}

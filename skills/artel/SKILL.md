@@ -63,17 +63,19 @@ Enforce these rules without exception:
 
 ## Release & Compatibility Facts
 
-- **Current pure-Go release (`v0.9.0`, SQLite schema v50):** installs 4 pure-Go binaries
+- **Current pure-Go release (`v0.9.1`, SQLite schema v51):** installs 4 pure-Go binaries
   (`artel`, `arteld`, `artelctl`, `arteltui`) with zero Node/Pi build dependencies.
-  - All 4 binaries report matching `--version` (e.g. `artelctl 0.9.0`).
+  - All 4 binaries report matching `--version` (e.g. `artelctl 0.9.1`).
   - New `coordinator`-mode requests default to **`task_result_v1`** (per-task isolated Git
     worktrees/branches `artel/task/<card-id>`, immutable `card_results`, per-card mandatory
-    `revmux` review budgets/continuations/pauses, per-card checks & MR publication boundaries,
+    `revmux` review budgets/continuations/pauses, optional explicit `--review-policy mvp` with
+    server-persisted `TaskSpec` contracts, finding annotations, and per-card repeat-cause
+    auto-stops cleared via `review-repeat-clear`, per-card checks & MR publication boundaries,
     and optional non-Git `workspace_mode: none` / `deliverable_kind: artifact` tasks).
     `execution_mode: direct`, explicit `--protocol review_flow_v1`, and pre-v0.9.0 requests keep
     `review_flow_v1` unchanged.
-  - Existing v49 SQLite databases upgrade non-destructively in place to v50 without `DROP TABLE`;
-    pre-v50 binaries fail closed on v50 databases, so upgrade all 4 binaries together.
+  - Existing v50 SQLite databases upgrade non-destructively in place to v51 without `DROP TABLE`;
+    pre-v51 binaries fail closed on v51 databases, so upgrade all 4 binaries together.
   - If upgrading from pre-v0.8.6, remove any legacy `--observer-socket` flag from `arteld` startup
     commands (`install.sh --restart` strips it automatically).
   - `GET /v1/snapshot` returns `{instance_id, event_seq, projects}` (legacy `tasks`/`queues`,
@@ -117,7 +119,7 @@ expected `--version`, backs up existing binaries into `${XDG_DATA_HOME:-$HOME/.l
 and swaps binaries atomically without `sudo`.
 
 ```sh
-# Install latest published GitHub release (or pin --version v0.9.0):
+# Install latest published GitHub release (or pin --version v0.9.1):
 ./install.sh install --json
 
 # Upgrade when arteld is stopped (fail-closed exit 3 if arteld is running):
@@ -128,7 +130,7 @@ and swaps binaries atomically without `sudo`.
 ./install.sh upgrade --restart --yes --json
 
 # Offline / local alternatives:
-./install.sh install --from-tarball /path/to/artel-0.9.0-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
+./install.sh install --from-tarball /path/to/artel-0.9.1-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
 ./install.sh install --from-source /abs/path/to/artel-checkout --json
 ```
 
@@ -354,11 +356,13 @@ artelctl stats flow --project <PROJECT_UUID> --bucket day
     `artelctl requests close-external --request <UUID> --revision <FULL_SHA> (--block-event-id <EVT> | --expected-review-id <REV>) --reason "<TEXT>"` (records `closed_external` with `result: null`, never `done`; confirm delivery separately via `artelctl flow confirm` if applicable).
 - **Per-task deliverables & non-Git projects (`task_result_v1`, v0.9.0+):** for `task_result_v1`
   requests (default for new `coordinator` requests; pass `--protocol review_flow_v1` to opt into
-  legacy shared-branch mode), pass `--card <CARD_UUID>` on `card-results`, `reviews`,
-  `review-budget`, `review-continue`, `review-pause`, `review-resume`, `checks`, `run-checks`,
-  `deliveries`, `delivery`, and `delivery-resolve` to inspect or act on an individual task's
-  immutable result without affecting sibling tasks. Non-Git projects register with
-  `artelctl projects register --workspace-mode none` (incompatible with `--review-mode revmux`).
+  legacy shared-branch mode, or `--review-policy mvp` on `requests create` / `artel run --team`
+  to opt into explicit MVP review policy and per-card repeat-cause stops), pass `--card <CARD_UUID>`
+  on `card-results`, `reviews`, `review-budget`, `review-continue`, `review-pause`,
+  `review-resume`, `review-repeat-clear`, `checks`, `run-checks`, `deliveries`, `delivery`, and
+  `delivery-resolve` to inspect or act on an individual task's immutable result without affecting
+  sibling tasks. Non-Git projects register with `artelctl projects register --workspace-mode none`
+  (incompatible with `--review-mode revmux`).
 - **Verifiable initiator event stream & durable delivery ACK (v0.8.3+):** `--until attention`
   requires `--request <REQUEST_UUID>` and a dedicated private `--cursor-file`. Omit `--kind`
   for all four attention events: `decision_requested`, `work_blocked`, `review_candidate_ready`,

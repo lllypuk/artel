@@ -66,7 +66,7 @@ func cardReviewBlockSourceActiveByReviewIDTx(ctx context.Context, tx *sql.Tx, re
 	var cardID string
 	err = tx.QueryRowContext(ctx, "SELECT card_id FROM card_reviews WHERE request_id=? AND id=?", requestID, reviewID).Scan(&cardID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, false, nil
+		return cardRepeatStopBlockSourceActiveByReviewIDTx(ctx, tx, requestID, participant, reviewID, eventID)
 	}
 	if err != nil {
 		return false, false, err
@@ -89,6 +89,36 @@ func cardReviewBlockSourceActiveByReviewIDTx(ctx context.Context, tx *sql.Tx, re
 		return true, latestState == string(domain.RequestReviewDegraded), nil
 	}
 	if participant != cardID {
+		return true, false, nil
+	}
+	var blocked bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')", requestID, cardID).Scan(&blocked); err != nil || !blocked {
+		return true, false, err
+	}
+	origin, err := lookupLatestParticipantBlockOriginTx(ctx, tx, requestID, cardID)
+	if err != nil {
+		return true, false, err
+	}
+	if origin.Known {
+		return true, origin.BlockSource == domain.RequestBlockSourceReview && origin.ReviewID == reviewID && (eventID == "" || origin.EventID == eventID), nil
+	}
+	return true, true, nil
+}
+
+func cardRepeatStopBlockSourceActiveByReviewIDTx(ctx context.Context, tx *sql.Tx, requestID, participant, reviewID, eventID string) (found, active bool, err error) {
+	hasStops, err := hasTable(ctx, tx, "card_review_repeat_stops")
+	if err != nil || !hasStops {
+		return false, false, err
+	}
+	var cardID, stopState string
+	err = tx.QueryRowContext(ctx, "SELECT card_id, state FROM card_review_repeat_stops WHERE request_id=? AND review_id=?", requestID, reviewID).Scan(&cardID, &stopState)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if stopState != domain.CardReviewRepeatStopActive || participant != cardID {
 		return true, false, nil
 	}
 	var blocked bool
@@ -252,6 +282,10 @@ func (t *requestTx) buildCardReviewBudget(cardID string, policy *ReviewPolicy) (
 	if err != nil {
 		return domain.CardReviewBudget{}, err
 	}
+	activeRepeatStop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, cardID)
+	if err != nil {
+		return domain.CardReviewBudget{}, err
+	}
 	var activeTurn bool
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
  SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase IN ('setup','running')
@@ -275,11 +309,66 @@ func (t *requestTx) buildCardReviewBudget(cardID string, policy *ReviewPolicy) (
 		CandidateReviewErrorRounds: candErrRounds,
 		Exhausted:                  consumed >= effectiveMax,
 		Pause:                      activePause,
+		RepeatStop:                 activeRepeatStop,
 		ActiveTurn:                 activeTurn,
 		CurrentReviewBlockEventID:  activeBlockEventID,
 		Grants:                     grants,
 	}
 	populateCardBudgetCounters(&b, history)
+	t.populateCardBudgetCandidateRangeTx(&b, cardID)
+	candState, err := t.inspectCardBudgetCandidateReviewEligibilityTx(c, &b, history)
+	if err != nil {
+		return domain.CardReviewBudget{}, err
+	}
+	populateCardBudgetActions(&b, t.request, policy, hasNonReviewBlock, candState)
+	return b, nil
+}
+
+type cardBudgetCandidateEligibility struct {
+	alreadyAccepted  bool
+	alreadyPassed    bool
+	needsNewRevision bool
+}
+
+func (t *requestTx) inspectCardBudgetCandidateReviewEligibilityTx(c domain.RequestCard, b *domain.CardReviewBudget, history []domain.CardReview) (cardBudgetCandidateEligibility, error) {
+	var out cardBudgetCandidateEligibility
+	if c.State == "done" || c.State == "pull_request" {
+		out.alreadyAccepted = true
+	} else if st, hasSt, err := loadCardResultStateTx(t.ctx, t.tx, c.ID); err != nil {
+		return out, err
+	} else if hasSt && st.AcceptanceState == domain.CardAcceptanceStateAccepted {
+		out.alreadyAccepted = true
+	}
+	if b.CandidateRevision == "" {
+		return out, nil
+	}
+	if latestReviewPassedForCandidate(history, b.CandidateResultVersion, b.CandidateRevision) {
+		out.alreadyPassed = true
+	}
+	if hasFailedCardReviewForHead(history, b.CandidateRevision) {
+		out.needsNewRevision = true
+		return out, nil
+	}
+	stoppedHead, err := hasRepeatStopForCardHeadTx(t.ctx, t.tx, c.ID, b.CandidateRevision)
+	if err != nil {
+		return out, err
+	}
+	out.needsNewRevision = stoppedHead
+	return out, nil
+}
+
+func latestReviewPassedForCandidate(history []domain.CardReview, resultVersion int64, headRevision string) bool {
+	if len(history) == 0 {
+		return false
+	}
+	latest := history[len(history)-1]
+	if latest.State != domain.RequestReviewPassed || latest.HeadRevision != headRevision {
+		return false
+	}
+	return resultVersion == 0 || latest.ResultVersion == resultVersion
+}
+
+func (t *requestTx) populateCardBudgetCandidateRangeTx(b *domain.CardReviewBudget, cardID string) {
 	if latestRes, hasRes, rErr := loadLatestCardResultTx(t.ctx, t.tx, t.RequestID, cardID); rErr == nil && hasRes {
 		b.CandidateResultVersion = latestRes.ResultVersion
 		b.CandidateRevision = latestRes.HeadRevision
@@ -299,12 +388,10 @@ func (t *requestTx) buildCardReviewBudget(cardID string, policy *ReviewPolicy) (
 			b.ReviewRange = b.ReviewBaseRevision + ".." + target
 		}
 	}
-	populateCardBudgetActions(&b, t.request, policy, hasNonReviewBlock)
-	return b, nil
 }
 
-func populateCardBudgetActions(b *domain.CardReviewBudget, req domain.Request, policy *ReviewPolicy, hasNonReviewBlock bool) {
-	if reason := cardBudgetEarlyUnavailableReason(b, req); reason != "" {
+func populateCardBudgetActions(b *domain.CardReviewBudget, req domain.Request, policy *ReviewPolicy, hasNonReviewBlock bool, cand cardBudgetCandidateEligibility) {
+	if reason := cardBudgetEarlyUnavailableReason(b, req, cand); reason != "" {
 		b.AvailableActions = []string{}
 		b.UnavailableReasons = map[string]string{
 			"request_review":  reason,
@@ -315,19 +402,20 @@ func populateCardBudgetActions(b *domain.CardReviewBudget, req domain.Request, p
 	}
 	actions := []string{}
 	unavailable := map[string]string{}
-	actions = appendCardReviewBudgetCoreActions(actions, unavailable, b, policy, hasNonReviewBlock)
+	actions = appendCardReviewBudgetCoreActions(actions, unavailable, b, policy, hasNonReviewBlock, cand)
 	actions = appendCardReviewBudgetPauseActions(actions, unavailable, b, hasNonReviewBlock)
+	actions = appendCardReviewBudgetRepeatStopActions(actions, unavailable, b, hasNonReviewBlock)
 	b.AvailableActions = actions
 	if len(unavailable) > 0 {
 		b.UnavailableReasons = unavailable
 	}
 }
 
-func cardBudgetEarlyUnavailableReason(b *domain.CardReviewBudget, req domain.Request) string {
+func cardBudgetEarlyUnavailableReason(b *domain.CardReviewBudget, req domain.Request, cand cardBudgetCandidateEligibility) string {
 	switch {
 	case domain.IsRequestClosed(req.State):
 		return "request is closed"
-	case !b.ReviewRequired:
+	case !b.ReviewRequired && b.RepeatStop == nil && (cand.alreadyAccepted || !cand.needsNewRevision):
 		return "revmux review is not enabled for this card"
 	case b.ActiveReviewID != "":
 		return "card review is already pending or running"
@@ -336,47 +424,78 @@ func cardBudgetEarlyUnavailableReason(b *domain.CardReviewBudget, req domain.Req
 	}
 }
 
-func appendCardReviewBudgetCoreActions(actions []string, unavailable map[string]string, b *domain.CardReviewBudget, policy *ReviewPolicy, hasNonReviewBlock bool) []string {
+func appendCardReviewBudgetCoreActions(actions []string, unavailable map[string]string, b *domain.CardReviewBudget, policy *ReviewPolicy, hasNonReviewBlock bool, cand cardBudgetCandidateEligibility) []string {
 	switch {
+	case !b.ReviewRequired:
+		unavailable["request_review"] = "revmux review is not enabled for this card"
+		unavailable["review_continue"] = "revmux review is not enabled for this card"
+		if b.RepeatStop == nil && !b.ActiveTurn && !hasNonReviewBlock && b.CurrentReviewBlockEventID == "" && !cand.alreadyAccepted && cand.needsNewRevision {
+			actions = append(actions, "rework_and_resubmit_new_revision")
+		}
 	case policy != nil && policy.Unavailable:
 		unavailable["request_review"] = "trusted revmux review worker is not configured for project"
 		unavailable["review_continue"] = "trusted revmux review worker is not configured for project"
 	case !b.Exhausted:
-		switch {
-		case b.Pause != nil:
-			unavailable["request_review"] = "card review is paused"
-		case b.ActiveTurn:
-			unavailable["request_review"] = "card has an active ACP turn in progress"
-		case hasNonReviewBlock || b.CurrentReviewBlockEventID != "":
-			unavailable["request_review"] = "card is blocked pending owner recovery"
-		case b.CandidateRevision == "":
-			unavailable["request_review"] = "card has no submitted candidate revision"
-		default:
-			actions = append(actions, "request_review")
-		}
+		actions = appendNonExhaustedCardBudgetActions(actions, unavailable, b, hasNonReviewBlock, cand)
 		unavailable["review_continue"] = "card review round budget is not exhausted"
 	default:
 		unavailable["request_review"] = fmt.Sprintf("card review round limit (%d) reached", b.EffectiveMaxRounds)
-		switch {
-		case hasNonReviewBlock:
-			unavailable["review_continue"] = "card is blocked for a non-review reason"
-		case b.ActiveTurn:
-			unavailable["review_continue"] = "card has an active ACP turn in progress"
-		case b.ConsumedRounds > b.EffectiveMaxRounds:
-			unavailable["review_continue"] = fmt.Sprintf("consumed rounds (%d) exceed effective limit (%d)", b.ConsumedRounds, b.EffectiveMaxRounds)
-		case b.OwnerGrantsRemaining <= 0:
-			unavailable["review_continue"] = fmt.Sprintf("owner review continuation grant cap (%d) reached", b.MaxOwnerGrantRounds)
-		case isRetryableIncompleteReviewState(b.LatestReviewState):
-			actions = append(actions, "owner_review_continue_on_new_revision", "owner_review_continue_retry_same_revision")
-		default:
-			actions = append(actions, "owner_review_continue_on_new_revision")
-		}
+		actions = appendExhaustedCardBudgetActions(actions, unavailable, b, hasNonReviewBlock)
+	}
+	return actions
+}
+
+func appendNonExhaustedCardBudgetActions(actions []string, unavailable map[string]string, b *domain.CardReviewBudget, hasNonReviewBlock bool, cand cardBudgetCandidateEligibility) []string {
+	switch {
+	case b.RepeatStop != nil:
+		unavailable["request_review"] = "card review stopped after repeated findings; clear repeat stop via review-repeat-clear before requesting review"
+	case b.Pause != nil:
+		unavailable["request_review"] = "card review is paused"
+	case b.ActiveTurn:
+		unavailable["request_review"] = "card has an active ACP turn in progress"
+	case hasNonReviewBlock || b.CurrentReviewBlockEventID != "":
+		unavailable["request_review"] = "card is blocked pending owner recovery"
+	case cand.alreadyAccepted:
+		unavailable["request_review"] = "card result is already accepted; request rework before requesting another review"
+	case b.CandidateRevision == "":
+		unavailable["request_review"] = "card has no submitted candidate revision"
+	case cand.alreadyPassed:
+		unavailable["request_review"] = "card review already passed for current candidate revision"
+	case cand.needsNewRevision:
+		unavailable["request_review"] = "blocking review findings require rework and resubmission on a new revision before requesting another card review"
+		actions = append(actions, "rework_and_resubmit_new_revision")
+	default:
+		actions = append(actions, "request_review")
+	}
+	return actions
+}
+
+func appendExhaustedCardBudgetActions(actions []string, unavailable map[string]string, b *domain.CardReviewBudget, hasNonReviewBlock bool) []string {
+	switch {
+	case b.RepeatStop != nil:
+		unavailable["review_continue"] = "card review repeat stop is active; clear repeat stop via review-repeat-clear first"
+	case hasNonReviewBlock:
+		unavailable["review_continue"] = "card is blocked for a non-review reason"
+	case b.ActiveTurn:
+		unavailable["review_continue"] = "card has an active ACP turn in progress"
+	case b.ConsumedRounds > b.EffectiveMaxRounds:
+		unavailable["review_continue"] = fmt.Sprintf("consumed rounds (%d) exceed effective limit (%d)", b.ConsumedRounds, b.EffectiveMaxRounds)
+	case b.OwnerGrantsRemaining <= 0:
+		unavailable["review_continue"] = fmt.Sprintf("owner review continuation grant cap (%d) reached", b.MaxOwnerGrantRounds)
+	case isRetryableIncompleteReviewState(b.LatestReviewState):
+		actions = append(actions, "owner_review_continue_on_new_revision", "owner_review_continue_retry_same_revision")
+	default:
+		actions = append(actions, "owner_review_continue_on_new_revision")
 	}
 	return actions
 }
 
 func appendCardReviewBudgetPauseActions(actions []string, unavailable map[string]string, b *domain.CardReviewBudget, hasNonReviewBlock bool) []string {
 	switch {
+	case !b.ReviewRequired:
+		unavailable["review_pause"] = "revmux review is not enabled for this card"
+	case b.RepeatStop != nil:
+		unavailable["review_pause"] = "card review repeat stop is active; clear repeat stop via review-repeat-clear first"
 	case b.Pause != nil && !b.ActiveTurn:
 		actions = append(actions, "owner_review_resume")
 		if b.Exhausted && !hasNonReviewBlock {
@@ -390,6 +509,21 @@ func appendCardReviewBudgetPauseActions(actions []string, unavailable map[string
 		if _, set := unavailable["review_pause"]; !set {
 			unavailable["review_pause"] = "card review pause unavailable"
 		}
+	}
+	return actions
+}
+
+func appendCardReviewBudgetRepeatStopActions(actions []string, unavailable map[string]string, b *domain.CardReviewBudget, hasNonReviewBlock bool) []string {
+	if b.RepeatStop == nil {
+		return actions
+	}
+	switch {
+	case b.ActiveTurn:
+		unavailable["review_repeat_clear"] = "card has an active ACP turn in progress"
+	case hasNonReviewBlock:
+		unavailable["review_repeat_clear"] = "card is blocked for a non-review reason"
+	default:
+		actions = append(actions, "owner_review_repeat_clear")
 	}
 	return actions
 }
@@ -552,6 +686,16 @@ func (t *requestTx) validateCardReviewContinue(in RequestInput, policy ReviewPol
 	}
 	if err := t.rejectAlreadyAcceptedCardReviewTx(c); err != nil {
 		return validatedCardReviewContinue{}, err
+	}
+	if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, c.ID); err != nil {
+		return validatedCardReviewContinue{}, err
+	} else if stop != nil {
+		return validatedCardReviewContinue{}, domain.Conflict("card review repeat stop is active; clear repeat stop via review-repeat-clear before review-continue")
+	}
+	if stoppedHead, err := hasRepeatStopForCardHeadTx(t.ctx, t.tx, c.ID, in.Revision); err != nil {
+		return validatedCardReviewContinue{}, err
+	} else if stoppedHead {
+		return validatedCardReviewContinue{}, domain.Conflict("repeat-stopped revision cannot be re-reviewed via review-continue; rework and submit a new revision")
 	}
 	latestRes, cardWS, err := t.loadVerifiedCardReviewTarget(c, in.Revision)
 	if err != nil {
@@ -804,6 +948,11 @@ func (t *requestTx) validateCardReviewPauseRequest(in RequestInput, policy *Revi
 	}
 	if err := t.checkCardActiveWorkflowFencesTx(t.CardID); err != nil {
 		return domain.CardReview{}, "", "", nil, err
+	}
+	if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, t.CardID); err != nil {
+		return domain.CardReview{}, "", "", nil, err
+	} else if stop != nil {
+		return domain.CardReview{}, "", "", nil, domain.Conflict("card review repeat stop is active; clear repeat stop via review-repeat-clear instead of review-pause")
 	}
 	latest, err := t.loadExhaustedCardReviewForPauseTx(in.ExpectedReviewID, policy)
 	if err != nil {

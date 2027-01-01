@@ -23,7 +23,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "protocol_version execution_mode delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head expected_project_version expected_binding_version"},
+	{"POST", "", "create", "project_id goal", "protocol_version review_policy execution_mode delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head expected_project_version expected_binding_version"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -50,6 +50,7 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/cards/{card}/reviews/continue", "card-review-continue", "revision verification reason expected_result_version", "expected_block_event_id expected_review_id expected_pause_id review_scope decision_id choice responder_kind"},
 	{"POST", "/{request}/cards/{card}/reviews/pause", "card-review-pause", "mode expected_review_id reason", "expected_block_event_id expected_pause_id decision_id choice responder_kind"},
 	{"DELETE", "/{request}/cards/{card}/reviews/pause", "card-review-pause-clear", "", ""},
+	{"POST", "/{request}/cards/{card}/reviews/repeat-stop/clear", "card-review-repeat-clear", "expected_stop_id expected_review_id expected_result_version expected_block_event_id reason", ""},
 	{"GET", "/{request}/cards/{card}/reviews/budget", "card-review-budget", "", ""},
 	{"GET", "/{request}/cards/{card}/reviews", "card-reviews", "", ""},
 	{"GET", "/{request}/cards/{card}/reviews/{review}", "card-review", "", ""},
@@ -110,7 +111,7 @@ func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, 
 func needsWorkspaceTimeout(action string) bool {
 	switch action {
 	case "create", "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "follow-up",
-		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-run-checks":
+		"card-request-review", "card-review-continue", "card-review-pause", "card-review-pause-clear", "card-review-repeat-clear", "card-run-checks":
 		return true
 	default:
 		return false
@@ -276,6 +277,12 @@ func validateCreateOnlyFields(w http.ResponseWriter, fields map[string]json.RawM
 		in.ProtocolVersion != domain.RequestProtocolReviewFlow &&
 		in.ProtocolVersion != domain.RequestProtocolTaskResult {
 		publicError(w, domain.Invalid("protocol_version must be review_flow_v1 or task_result_v1"))
+		return false
+	}
+	if _, present := fields["review_policy"]; present &&
+		in.ReviewPolicy != domain.RequestReviewPolicyStrict &&
+		in.ReviewPolicy != domain.RequestReviewPolicyMVP {
+		publicError(w, domain.Invalid("review_policy must be strict or mvp"))
 		return false
 	}
 	if _, present := fields["execution_mode"]; present && (in.ExecutionMode == "" || !domain.ValidExecutionMode(in.ExecutionMode)) {

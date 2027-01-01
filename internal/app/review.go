@@ -370,6 +370,8 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		ReviewsRoot:    reviewsRoot,
 		ProtectedRoots: protectedRoots,
 		Goal:           claimed.RequestGoal,
+		ReviewPolicy:   claimed.ReviewPolicy,
+		TaskContract:   claimed.TaskContract,
 		Verification:   claimed.Review.Verification,
 		CardTitles:     claimed.CardTitles,
 		CleanupLock:    lock,

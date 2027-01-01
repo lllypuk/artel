@@ -23,6 +23,12 @@ const (
 	// acceptance, and publication boundary while the request aggregates progress.
 	RequestProtocolTaskResult = "task_result_v1"
 
+	// RequestReviewPolicyStrict is the default full strict review policy.
+	RequestReviewPolicyStrict = "strict"
+	// RequestReviewPolicyMVP is the explicit owner-selected MVP review policy
+	// for task_result_v1 requests.
+	RequestReviewPolicyMVP = "mvp"
+
 	// Explicit in-stage review actions for RequestProtocolReviewFlow.
 	CardReviewActionAccept   = "accept"
 	CardReviewActionRework   = "rework"
@@ -58,6 +64,20 @@ func ProtocolUsesReviewFlow(version string) bool {
 // deliverables and immutable CardResult versions (task_result_v1).
 func ProtocolUsesTaskResult(version string) bool {
 	return version == RequestProtocolTaskResult
+}
+
+// ValidRequestReviewPolicy reports whether policy is a supported explicit
+// request review policy ("", "strict", or "mvp").
+func ValidRequestReviewPolicy(policy string) bool {
+	return policy == "" || policy == RequestReviewPolicyStrict || policy == RequestReviewPolicyMVP
+}
+
+// NormalizeRequestReviewPolicy resolves an empty review policy to "strict".
+func NormalizeRequestReviewPolicy(policy string) string {
+	if policy == RequestReviewPolicyMVP {
+		return RequestReviewPolicyMVP
+	}
+	return RequestReviewPolicyStrict
 }
 
 // SupportedRequestProtocol reports whether version is a known request workflow
@@ -147,6 +167,7 @@ type Request struct {
 	DeliveryGoalID        string                         `json:"delivery_goal_id,omitempty"`
 	FlowUnitID            string                         `json:"flow_unit_id,omitempty"`
 	ProtocolVersion       string                         `json:"protocol_version,omitempty"`
+	ReviewPolicy          string                         `json:"review_policy,omitempty"`
 	ExecutionMode         string                         `json:"execution_mode,omitempty"`
 	PinnedBaseRevision    string                         `json:"pinned_base_revision,omitempty"`
 	State                 string                         `json:"state"`
@@ -184,6 +205,18 @@ func (r Request) UsesReviewFlow() bool {
 // immutable CardResult versions (task_result_v1).
 func (r Request) UsesTaskResult() bool {
 	return ProtocolUsesTaskResult(r.ProtocolVersion)
+}
+
+// EffectiveReviewPolicy returns the resolved request review policy ("strict"
+// by default, or "mvp" only when explicitly configured by the owner).
+func (r Request) EffectiveReviewPolicy() string {
+	return NormalizeRequestReviewPolicy(r.ReviewPolicy)
+}
+
+// UsesMVPReviewPolicy reports whether the request explicitly opted into the
+// task_result_v1 MVP review policy.
+func (r Request) UsesMVPReviewPolicy() bool {
+	return r.UsesTaskResult() && r.EffectiveReviewPolicy() == RequestReviewPolicyMVP
 }
 
 // EffectiveExecutionMode returns "direct" or "coordinator" (defaulting empty

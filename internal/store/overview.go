@@ -229,18 +229,19 @@ type ovPickedRow struct {
 }
 
 type ovCardInfo struct {
-	id           string
-	shortID      int64
-	version      int64
-	title        string
-	state        string
-	developer    string
-	consultation string
-	reviewStatus string
-	reviewRound  int
-	revision     string
-	acceptance   *domain.CardAcceptance
-	dependsOn    []string
+	id              string
+	shortID         int64
+	version         int64
+	title           string
+	state           string
+	developer       string
+	consultation    string
+	reviewStatus    string
+	reviewRound     int
+	revision        string
+	deliverableKind string
+	acceptance      *domain.CardAcceptance
+	dependsOn       []string
 }
 
 func ovCardsToDomainMap(cards map[string]ovCardInfo) map[string]domain.RequestCard {
@@ -1364,18 +1365,19 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 			byReq[rid] = make(map[string]ovCardInfo)
 		}
 		byReq[rid][cid] = ovCardInfo{
-			id:           card.ID,
-			shortID:      shortID,
-			version:      card.Version,
-			title:        card.Title,
-			state:        card.State,
-			developer:    card.Developer,
-			consultation: card.Consultation,
-			reviewStatus: card.ReviewStatus,
-			reviewRound:  card.ReviewRound,
-			revision:     card.Revision,
-			acceptance:   card.Acceptance,
-			dependsOn:    card.DependsOn,
+			id:              card.ID,
+			shortID:         shortID,
+			version:         card.Version,
+			title:           card.Title,
+			state:           card.State,
+			developer:       card.Developer,
+			consultation:    card.Consultation,
+			reviewStatus:    card.ReviewStatus,
+			reviewRound:     card.ReviewRound,
+			revision:        card.Revision,
+			deliverableKind: card.Spec.EffectiveDeliverableKind(),
+			acceptance:      card.Acceptance,
+			dependsOn:       card.DependsOn,
 		}
 		totals[rid]++
 		if card.State == "done" {

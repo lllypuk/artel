@@ -361,21 +361,29 @@ func assertArtelRunRecoveryConflictGuardsAndFlags(t *testing.T, fxBound *runRevm
 
 	// Recovery hint flags preserve explicit policy/profile selections and pinned versions.
 	recFlags := strings.Join(buildRunRecoveryFlags(runTaskOptions{
-		team:           true,
-		hasReviewMode:  true,
-		reviewMode:     "revmux",
-		review:         "revmux-default",
-		deliveryChecks: "go-checks",
-		endpoint:       endpoint,
-		tokenFile:      tokPath,
+		team:            true,
+		hasReviewPolicy: true,
+		reviewPolicy:    domain.RequestReviewPolicyMVP,
+		hasReviewMode:   true,
+		reviewMode:      "revmux",
+		review:          "revmux-default",
+		deliveryChecks:  "go-checks",
+		endpoint:        endpoint,
+		tokenFile:       tokPath,
 	}, uncommittedKey, projID, headSHA, 2, 3), " ")
 	for _, want := range []string{
-		"--team", "--review-mode 'revmux'", "--review 'revmux-default'",
+		"--team", "--review-policy 'mvp'", "--review-mode 'revmux'", "--review 'revmux-default'",
 		"--delivery-checks 'go-checks'", "--expected-project-version 2", "--expected-binding-version 3",
 		"--endpoint", "--token-file",
 	} {
 		if !strings.Contains(recFlags, want) {
 			t.Fatalf("buildRunRecoveryFlags missing %q:\n%s", want, recFlags)
 		}
+	}
+
+	// --review-policy mvp must fail closed without --team (direct mode uses review_flow_v1).
+	var pOut, pErr bytes.Buffer
+	if code := runTaskCmd([]string{"--review-policy", "mvp", "Goal without team"}, nil, &pOut, &pErr); code != 2 {
+		t.Fatalf("expected exit 2 for --review-policy mvp without --team, got %d stderr=%s", code, pErr.String())
 	}
 }

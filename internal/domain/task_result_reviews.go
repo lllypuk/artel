@@ -57,6 +57,7 @@ func (rv CardReview) ToRequestReview() RequestReview {
 		Findings:          rv.Findings,
 		OpenQuestions:     rv.OpenQuestions,
 		FindingsTruncated: rv.FindingsTruncated,
+		ContractBoundary:  rv.ContractBoundary,
 		Diagnostic:        rv.Diagnostic,
 		StopReason:        rv.StopReason,
 		CreatedAt:         rv.CreatedAt,
@@ -99,6 +100,7 @@ type CardReview struct {
 	Findings          []RequestReviewFinding      `json:"findings"`
 	OpenQuestions     []RequestReviewOpenQuestion `json:"open_questions,omitempty"`
 	FindingsTruncated bool                        `json:"findings_truncated,omitempty"`
+	ContractBoundary  *ReviewContractBoundary     `json:"contract_boundary,omitempty"`
 	Diagnostic        *RequestReviewDiagnostic    `json:"diagnostic,omitempty"`
 	StopReason        string                      `json:"stop_reason,omitempty"`
 	CreatedAt         string                      `json:"created_at"`
@@ -142,47 +144,48 @@ type CardReviewPause struct {
 // CardReviewBudget summarizes mandatory review consumption, verified verdicts,
 // remaining grants, active pause, and allowed next actions for one task card.
 type CardReviewBudget struct {
-	RequestID                  string             `json:"request_id"`
-	CardID                     string             `json:"card_id"`
-	ReviewRequired             bool               `json:"review_required"`
-	BaseMaxRounds              int                `json:"base_max_rounds"`
-	OwnerGrantedRounds         int                `json:"owner_granted_rounds"`
-	MaxOwnerGrantRounds        int                `json:"max_owner_grant_rounds"`
-	OwnerGrantsRemaining       int                `json:"owner_grants_remaining"`
-	EffectiveMaxRounds         int                `json:"effective_max_rounds"`
-	ConsumedRounds             int                `json:"consumed_rounds"`
-	RemainingRounds            int                `json:"remaining_rounds"`
-	CardReviewRounds           int                `json:"card_review_rounds"`
-	CandidateReviewRounds      int                `json:"candidate_review_rounds"`
-	ActiveReviewID             string             `json:"active_review_id,omitempty"`
-	VerifiedPassedRounds       int                `json:"verified_passed_rounds"`
-	VerifiedFailedRounds       int                `json:"verified_failed_rounds"`
-	TechnicalErrorRounds       int                `json:"technical_error_rounds"`
-	IncompleteRosterRounds     int                `json:"incomplete_roster_rounds"`
-	InterruptedRounds          int                `json:"interrupted_rounds"`
-	CandidateReviewErrorRounds int                `json:"candidate_review_error_rounds"`
-	LatestRound                int                `json:"latest_round,omitempty"`
-	LatestReviewID             string             `json:"latest_review_id,omitempty"`
-	LatestReviewState          RequestReviewState `json:"latest_review_state,omitempty"`
-	LatestHeadRevision         string             `json:"latest_head_revision,omitempty"`
-	LatestStopReason           string             `json:"latest_stop_reason,omitempty"`
-	LatestVerifiedRound        int                `json:"latest_verified_round,omitempty"`
-	LatestVerifiedReviewID     string             `json:"latest_verified_review_id,omitempty"`
-	LatestVerifiedState        RequestReviewState `json:"latest_verified_state,omitempty"`
-	LatestVerifiedHeadRevision string             `json:"latest_verified_head_revision,omitempty"`
-	LatestVerifiedGatingCount  *int               `json:"latest_verified_gating_count,omitempty"`
-	CandidateResultVersion     int64              `json:"candidate_result_version,omitempty"`
-	CandidateRevision          string             `json:"candidate_revision,omitempty"`
-	ReviewBaseRevision         string             `json:"review_base_revision,omitempty"`
-	ReviewRange                string             `json:"review_range,omitempty"`
-	Exhausted                  bool               `json:"exhausted"`
-	Pause                      *CardReviewPause   `json:"pause,omitempty"`
-	ActiveTurn                 bool               `json:"active_turn,omitempty"`
-	CurrentReviewBlockEventID  string             `json:"current_review_block_event_id,omitempty"`
-	AvailableActions           []string           `json:"available_actions"`
-	AvailableActionsAfterTurn  []string           `json:"available_actions_after_turn,omitempty"`
-	UnavailableReasons         map[string]string  `json:"unavailable_reasons,omitempty"`
-	Grants                     []CardReviewGrant  `json:"grants"`
+	RequestID                  string                `json:"request_id"`
+	CardID                     string                `json:"card_id"`
+	ReviewRequired             bool                  `json:"review_required"`
+	BaseMaxRounds              int                   `json:"base_max_rounds"`
+	OwnerGrantedRounds         int                   `json:"owner_granted_rounds"`
+	MaxOwnerGrantRounds        int                   `json:"max_owner_grant_rounds"`
+	OwnerGrantsRemaining       int                   `json:"owner_grants_remaining"`
+	EffectiveMaxRounds         int                   `json:"effective_max_rounds"`
+	ConsumedRounds             int                   `json:"consumed_rounds"`
+	RemainingRounds            int                   `json:"remaining_rounds"`
+	CardReviewRounds           int                   `json:"card_review_rounds"`
+	CandidateReviewRounds      int                   `json:"candidate_review_rounds"`
+	ActiveReviewID             string                `json:"active_review_id,omitempty"`
+	VerifiedPassedRounds       int                   `json:"verified_passed_rounds"`
+	VerifiedFailedRounds       int                   `json:"verified_failed_rounds"`
+	TechnicalErrorRounds       int                   `json:"technical_error_rounds"`
+	IncompleteRosterRounds     int                   `json:"incomplete_roster_rounds"`
+	InterruptedRounds          int                   `json:"interrupted_rounds"`
+	CandidateReviewErrorRounds int                   `json:"candidate_review_error_rounds"`
+	LatestRound                int                   `json:"latest_round,omitempty"`
+	LatestReviewID             string                `json:"latest_review_id,omitempty"`
+	LatestReviewState          RequestReviewState    `json:"latest_review_state,omitempty"`
+	LatestHeadRevision         string                `json:"latest_head_revision,omitempty"`
+	LatestStopReason           string                `json:"latest_stop_reason,omitempty"`
+	LatestVerifiedRound        int                   `json:"latest_verified_round,omitempty"`
+	LatestVerifiedReviewID     string                `json:"latest_verified_review_id,omitempty"`
+	LatestVerifiedState        RequestReviewState    `json:"latest_verified_state,omitempty"`
+	LatestVerifiedHeadRevision string                `json:"latest_verified_head_revision,omitempty"`
+	LatestVerifiedGatingCount  *int                  `json:"latest_verified_gating_count,omitempty"`
+	CandidateResultVersion     int64                 `json:"candidate_result_version,omitempty"`
+	CandidateRevision          string                `json:"candidate_revision,omitempty"`
+	ReviewBaseRevision         string                `json:"review_base_revision,omitempty"`
+	ReviewRange                string                `json:"review_range,omitempty"`
+	Exhausted                  bool                  `json:"exhausted"`
+	Pause                      *CardReviewPause      `json:"pause,omitempty"`
+	RepeatStop                 *CardReviewRepeatStop `json:"repeat_stop,omitempty"`
+	ActiveTurn                 bool                  `json:"active_turn,omitempty"`
+	CurrentReviewBlockEventID  string                `json:"current_review_block_event_id,omitempty"`
+	AvailableActions           []string              `json:"available_actions"`
+	AvailableActionsAfterTurn  []string              `json:"available_actions_after_turn,omitempty"`
+	UnavailableReasons         map[string]string     `json:"unavailable_reasons,omitempty"`
+	Grants                     []CardReviewGrant     `json:"grants"`
 }
 
 // CardReviewContinueResult is returned by POST /acp/v1/requests/{id}/cards/{card}/reviews/continue.

@@ -440,6 +440,18 @@ func kanbanTreePlanApprovalTag(pa *domain.RequestPlanApproval, closed bool) stri
 	}
 }
 
+func kanbanTreeRequestStageTag(g *kanbanRequestGroup, fallbackStage string) string {
+	switch {
+	case g.PrimaryTask.ClosedExternal || g.RequestState == domain.RequestClosedExternal:
+		return "закрыто внешне"
+	case g.RequestState == "done" && g.DeliveryStage != "":
+		stageLabel, _ := formatClosedKanbanDeliveryLine(g.DeliveryStage)
+		return stageLabel
+	default:
+		return fallbackStage
+	}
+}
+
 func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	var tags []string
 	if g.UnknownProtocol {
@@ -451,6 +463,9 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	}
 	if !closed && g.OpenQuestions > 0 {
 		tags = append(tags, fmt.Sprintf("◆ вопр:%d", g.OpenQuestions))
+	}
+	if !closed && g.PrimaryTask.ExternalCompletionRecorded {
+		tags = append(tags, "внешн. итог → закрыть")
 	}
 	if !closed && g.RequestBlocked {
 		tags = append(tags, "! блок")
@@ -466,19 +481,48 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 			}
 		}
 		tags = append(tags, fmt.Sprintf("карт:%d/%d", done, len(g.Cards)))
-		if g.RequestState == "done" && g.DeliveryStage != "" {
-			stageLabel, _ := formatClosedKanbanDeliveryLine(g.DeliveryStage)
-			tags = append(tags, stageLabel)
+		if stTag := kanbanTreeRequestStageTag(g, ""); stTag != "" {
+			tags = append(tags, stTag)
 		}
-	} else {
-		if g.RequestState == "done" && g.DeliveryStage != "" {
-			stageLabel, _ := formatClosedKanbanDeliveryLine(g.DeliveryStage)
-			tags = append(tags, stageLabel)
-		} else {
-			tags = append(tags, kanbanBoardStageRU(g.PrimaryTask.BoardStage))
-		}
+		return tags
 	}
-	return tags
+	return append(tags, kanbanTreeRequestStageTag(g, kanbanBoardStageRU(g.PrimaryTask.BoardStage)))
+}
+
+func kanbanTreeCardStageLabel(item store.KanbanTaskItem) string {
+	switch {
+	case item.UnknownProtocol:
+		return "Неизв. прот."
+	case item.ClosedExternal:
+		return "закрыто внешне"
+	case isItemChecking(item):
+		return "проверяется"
+	case item.CardResultState != nil &&
+		item.CardResultState.AcceptanceState == domain.CardAcceptanceStateAccepted &&
+		item.CardResultState.DeliveryTarget == domain.DeliveryTargetMR &&
+		item.CardResultState.PublicationState != domain.CardPublicationStatePublished:
+		return "ждёт MR"
+	default:
+		return kanbanBoardStageRU(item.BoardStage)
+	}
+}
+
+func kanbanTreeCardStyle(item store.KanbanTaskItem, selected bool) string {
+	if selected {
+		return ansiReverse
+	}
+	switch {
+	case item.UnknownProtocol:
+		return ansiYellow
+	case item.Blocked != nil || (item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive):
+		return ansiRed
+	case item.Running != nil:
+		return ansiGreen
+	case domain.IsRequestClosed(item.BoardStage):
+		return ansiDim
+	default:
+		return ""
+	}
 }
 
 func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, width int, secret string) styledLine {
@@ -490,16 +534,12 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	if selected {
 		prefix = "  > "
 	}
-	stage := kanbanBoardStageRU(item.BoardStage)
-	if item.UnknownProtocol {
-		stage = "Неизв. прот."
-	}
+	stage := kanbanTreeCardStageLabel(item)
 	title := SanitizeInline(RedactSecret(item.Title, secret))
 	if item.CardShortID > 0 {
 		title = fmt.Sprintf("#%d %s", item.CardShortID, title)
 	}
-	var parts []string
-	parts = append(parts, fmt.Sprintf("%s%s[%s] %s", prefix, branch, stage, title))
+	parts := []string{fmt.Sprintf("%s%s[%s] %s", prefix, branch, stage, title)}
 	if item.CardReviewStatus != "" {
 		parts = append(parts, compactCardReviewStatusRU(item.CardReviewStatus, item.CardReviewRound))
 	}
@@ -511,25 +551,12 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	if item.CardRevision != "" {
 		parts = append(parts, "карт."+ShortID(item.CardRevision))
 	}
-	if item.Blocked != nil {
+	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
+		parts = append(parts, "! повтор ревью (владелец)")
+	} else if item.Blocked != nil {
 		parts = append(parts, "! блок")
 	}
-	text := Truncate(strings.Join(parts, " · "), width)
-	style := ""
-	switch {
-	case item.UnknownProtocol:
-		style = ansiYellow
-	case item.Blocked != nil:
-		style = ansiRed
-	case item.Running != nil:
-		style = ansiGreen
-	case domain.IsRequestClosed(item.BoardStage):
-		style = ansiDim
-	}
-	if selected {
-		style = ansiReverse
-	}
-	return styledLine{text: text, style: style}
+	return styledLine{text: Truncate(strings.Join(parts, " · "), width), style: kanbanTreeCardStyle(item, selected)}
 }
 
 func formatKanbanTreeActor(role, actor, secret string) string {

@@ -79,7 +79,9 @@ func buildKanbanReviewBudgetSummary(req domain.Request, m *kanbanReviewMeta, pro
 	if !exhausted && activePause == nil {
 		return nil
 	}
+	reviewRequired := req.ReviewRequired
 	summary := &domain.KanbanReviewBudgetSummary{
+		ReviewRequired:       &reviewRequired,
 		ConsumedRounds:       consumed,
 		EffectiveMaxRounds:   effectiveMax,
 		OwnerGrantsRemaining: max(0, domain.MaxOwnerReviewExtraRounds-m.grantedExtra),

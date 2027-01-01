@@ -68,6 +68,9 @@ func hasActiveReviewPauseTx(ctx context.Context, tx *sql.Tx, requestID string) (
 }
 
 func clearRequestReviewPauseTx(ctx context.Context, tx *sql.Tx, requestID string) error {
+	if err := clearCardReviewRepeatStopsForRequestTx(ctx, tx, requestID, "system", "request closed or rejected"); err != nil {
+		return err
+	}
 	hasTbl, err := hasTable(ctx, tx, "request_review_pauses")
 	if err != nil || !hasTbl {
 		return err

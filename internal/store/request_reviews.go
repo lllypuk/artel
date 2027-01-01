@@ -64,6 +64,8 @@ type ClaimedReview struct {
 	ProjectRoot   string
 	Workspace     RequestWorkspace
 	RequestGoal   string
+	ReviewPolicy  string
+	TaskContract  *domain.ReviewTaskContract
 	CardTitles    []string
 	Claim         string
 	TaskMaxRounds int
@@ -1237,6 +1239,7 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.Cal
 		ProjectRoot:   cand.projectRoot,
 		Workspace:     ws,
 		RequestGoal:   cand.requestGoal,
+		ReviewPolicy:  domain.RequestReviewPolicyStrict,
 		CardTitles:    titles,
 		Claim:         claim,
 		TaskMaxRounds: taskMaxRounds,

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -119,7 +120,9 @@ type ClaimedTechOp struct {
 	ProjectID                string
 	Op                       domain.RequestTechOp
 	Workspace                RequestWorkspace
+	BaseRevision             string
 	Request                  domain.Request
+	TaskContract             *domain.ReviewTaskContract
 	UsedReviewRounds         int
 	EffectiveMaxReviewRounds int
 }
@@ -132,6 +135,8 @@ type TechOpFinish struct {
 	Degraded               bool
 	Summary                string
 	Findings               []domain.TechOpFinding
+	GatingCount            int
+	FindingsTruncated      bool
 	ErrorCode              string
 	ExpectedProfileName    string
 	ExpectedProfileVersion string
@@ -544,28 +549,37 @@ func hasProjectDeliveryCheckBindingTx(ctx context.Context, tx *sql.Tx, projectID
 	return strings.TrimSpace(chkName) != "", nil
 }
 
-func checkTechOpActiveWorkflowFencesTx(t *requestTx, cardID, allowOwnedBlockParticipant string) error {
-	if t.request.UsesTaskResult() {
-		if err := t.checkCardActiveWorkflowFencesTx(cardID); err != nil {
-			return err
-		}
-		if pause, err := loadActiveCardReviewPauseTx(t.ctx, t.tx, cardID); err != nil {
-			return err
-		} else if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
-			return domain.Conflict("card review is paused (mode=paused); resume or switch to local_rework before queuing technical operations")
-		}
-		if allowOwnedBlockParticipant != cardID {
-			var cardBlocked bool
-			if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+func checkTaskResultTechOpFencesTx(t *requestTx, cardID, allowOwnedBlockParticipant string) error {
+	if err := t.checkCardActiveWorkflowFencesTx(cardID); err != nil {
+		return err
+	}
+	if pause, err := loadActiveCardReviewPauseTx(t.ctx, t.tx, cardID); err != nil {
+		return err
+	} else if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
+		return domain.Conflict("card review is paused (mode=paused); resume or switch to local_rework before queuing technical operations")
+	}
+	if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, cardID); err != nil {
+		return err
+	} else if stop != nil {
+		return domain.Conflict("card review is stopped after repeated findings; clear repeat stop before queuing technical operations")
+	}
+	if allowOwnedBlockParticipant != cardID {
+		var cardBlocked bool
+		if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
  SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked'
 )`, t.RequestID, cardID).Scan(&cardBlocked); err != nil {
-				return err
-			}
-			if cardBlocked {
-				return domain.Conflict("card has an active block requiring recovery before queuing a technical operation")
-			}
+			return err
 		}
-		return nil
+		if cardBlocked {
+			return domain.Conflict("card has an active block requiring recovery before queuing a technical operation")
+		}
+	}
+	return nil
+}
+
+func checkTechOpActiveWorkflowFencesTx(t *requestTx, cardID, allowOwnedBlockParticipant string) error {
+	if t.request.UsesTaskResult() {
+		return checkTaskResultTechOpFencesTx(t, cardID, allowOwnedBlockParticipant)
 	}
 	if openIntent, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
 		return err
@@ -687,19 +701,58 @@ func validateTechOpCreationPreconditionsTx(
 	if err != nil {
 		return domain.RequestCard{}, err
 	}
-	if t.request.UsesTaskResult() && (card.State == "done" || card.State == "pull_request") {
-		return domain.RequestCard{}, domain.Conflict("technical operations require an active unaccepted card")
-	}
-	if card.Version != expectedVersion {
-		return domain.RequestCard{}, domain.Conflict("card version mismatch")
-	}
-	if card.Revision != revision {
-		return domain.RequestCard{}, domain.Conflict("card revision mismatch")
+	if err := validateTechOpCardTargetTx(t, card, expectedVersion, revision, kind); err != nil {
+		return domain.RequestCard{}, err
 	}
 	if err := validateTechOpPolicyTx(t, cardID, kind, profileName, policy); err != nil {
 		return domain.RequestCard{}, err
 	}
 	return card, nil
+}
+
+func validateTechOpCardTargetTx(t *requestTx, card domain.RequestCard, expectedVersion int64, revision string, kind domain.TechOpKind) error {
+	if t.request.UsesTaskResult() && (card.State == "done" || card.State == "pull_request") {
+		return domain.Conflict("technical operations require an active unaccepted card")
+	}
+	if card.Version != expectedVersion {
+		return domain.Conflict("card version mismatch")
+	}
+	if card.Revision != revision {
+		return domain.Conflict("card revision mismatch")
+	}
+	if t.request.UsesTaskResult() && kind == domain.TechOpKindCandidateReview {
+		if stoppedHead, err := hasRepeatStopForCardHeadTx(t.ctx, t.tx, card.ID, revision); err != nil {
+			return err
+		} else if stoppedHead {
+			return domain.Conflict("blocking review findings require a new revision before another candidate review")
+		}
+		return validateCandidateReviewDependencyPinsTx(t.ctx, t.tx, t.RequestID, card, revision)
+	}
+	return nil
+}
+
+func validateCandidateReviewDependencyPinsTx(ctx context.Context, tx *sql.Tx, requestID string, card domain.RequestCard, revision string) error {
+	if card.ReviewStatus == domain.CardReviewStatusReverifyRequired {
+		return domain.Conflict("card dependencies changed; reverify or resubmit before candidate_review")
+	}
+	latest, hasRes, err := loadLatestCardResultTx(ctx, tx, requestID, card.ID)
+	if err != nil {
+		return err
+	}
+	if hasRes && latest.HeadRevision == revision {
+		curDeps, depErr := snapshotAcceptedDependencyResultsTx(ctx, tx, requestID, card.DependsOn)
+		if depErr != nil {
+			var dErr *domain.Error
+			if errors.As(depErr, &dErr) && (dErr.Code == "conflict" || dErr.Code == "not_found") {
+				return domain.Conflict("card dependency version is not currently accepted; resubmit before candidate_review")
+			}
+			return depErr
+		}
+		if !slices.Equal(latest.Dependencies, curDeps) {
+			return domain.Conflict("card dependency version changed; resubmit before candidate_review")
+		}
+	}
+	return nil
 }
 
 func validateTechOpProfileName(kind domain.TechOpKind, profileName string) error {
@@ -1431,6 +1484,11 @@ func claimTechOpCandidateTx(
 		return nil, false, err
 	}
 	nowStr := now.UTC().Format(time.RFC3339Nano)
+	if superseded, sErr := supersedeStaleCandidateReviewBeforeClaimTx(ctx, tx, req, op, nowStr); sErr != nil {
+		return nil, false, sErr
+	} else if superseded {
+		return nil, true, nil
+	}
 	if op.Kind == domain.TechOpKindCandidateReview && usedRounds >= effectiveMax {
 		if err := stopExhaustedCandidateReviewOpTx(ctx, tx, clients, req, op, effectiveMax, nowStr); err != nil {
 			return nil, false, err
@@ -1450,6 +1508,14 @@ func claimTechOpCandidateTx(
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=`+nextProjectQueueTurnSQL+` WHERE request_id=?`, projectID, projectID, reqID); err != nil {
 		return nil, false, err
 	}
+	contract, err := loadTechOpTaskContractTx(ctx, tx, req, op)
+	if err != nil {
+		return nil, false, err
+	}
+	baseRev := ws.BaseRevision
+	if contract != nil && contract.BaseRevision != "" {
+		baseRev = contract.BaseRevision
+	}
 	op.Status = domain.TechOpStatusRunning
 	op.Claim = claim
 	op.StartedAt = nowStr
@@ -1458,10 +1524,61 @@ func claimTechOpCandidateTx(
 		ProjectID:                projectID,
 		Op:                       op,
 		Workspace:                ws,
+		BaseRevision:             baseRev,
 		Request:                  req,
+		TaskContract:             contract,
 		UsedReviewRounds:         usedRounds,
 		EffectiveMaxReviewRounds: effectiveMax,
 	}, false, nil
+}
+
+func loadTechOpTaskContractTx(ctx context.Context, tx *sql.Tx, req domain.Request, op domain.RequestTechOp) (*domain.ReviewTaskContract, error) {
+	if op.Kind != domain.TechOpKindCandidateReview || !req.UsesTaskResult() || op.CardID == "" {
+		return nil, nil
+	}
+	return buildCardReviewContractTx(ctx, tx, req, op.CardID, 0, op.CardVersion, op.Revision, "")
+}
+
+func supersedeStaleCandidateReviewBeforeClaimTx(ctx context.Context, tx *sql.Tx, req domain.Request, op domain.RequestTechOp, nowStr string) (bool, error) {
+	if op.Kind != domain.TechOpKindCandidateReview || !req.UsesTaskResult() || op.CardID == "" {
+		return false, nil
+	}
+	stop, sErr := loadActiveCardReviewRepeatStopTx(ctx, tx, op.CardID)
+	if sErr != nil {
+		return false, sErr
+	}
+	stale := stop != nil
+	if !stale {
+		card, cErr := requestRecord[domain.RequestCard](tx.QueryRowContext(ctx, "SELECT record FROM request_cards WHERE request_id=? AND id=?", req.ID, op.CardID))
+		if cErr != nil {
+			var dErr *domain.Error
+			if errors.As(cErr, &dErr) && dErr.Code == "not_found" {
+				stale = true
+			} else {
+				return false, cErr
+			}
+		} else if card.Version != op.CardVersion || card.Revision != op.Revision {
+			stale = true
+		} else if pinErr := validateCandidateReviewDependencyPinsTx(ctx, tx, req.ID, card, op.Revision); pinErr != nil {
+			var dErr *domain.Error
+			if errors.As(pinErr, &dErr) && dErr.Code == "conflict" {
+				stale = true
+			} else {
+				return false, pinErr
+			}
+		}
+	}
+	if !stale {
+		return false, nil
+	}
+	summary := "card candidate or dependency version changed before candidate_review launch"
+	if stop != nil {
+		summary = "card review repeat stop became active before candidate_review launch"
+	}
+	_, uErr := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status='superseded', claim='', budget_consumed=0, summary=?, error_code='target_changed', finished_at=?, updated_at=?
+ WHERE id=? AND status='queued'`, summary, nowStr, nowStr, op.ID)
+	return uErr == nil, uErr
 }
 
 // RecordTechOpProfile pins the resolved profile name and version on a running
@@ -1648,6 +1765,11 @@ func applyTechOpOutcomeTx(
 			}
 			return blockTechOpParticipantTx(ctx, tx, clients, req, op, msg, now)
 		}
+		if stopped, err := maybeStopCandidateReviewForRepeatCauseTx(ctx, tx, clients, req, card, op, fin.GatingCount, fin.FindingsTruncated, now); err != nil {
+			return err
+		} else if stopped {
+			return nil
+		}
 		return autoReworkCardAfterTechOpTx(ctx, tx, clients, req, card, op, now)
 
 	default: // unavailable | interrupted
@@ -1687,6 +1809,11 @@ func canAutoReworkAfterTechOpTx(
 			return false, "", err
 		} else if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
 			return false, "card review is paused (mode=paused)", nil
+		}
+		if stop, err := loadActiveCardReviewRepeatStopTx(ctx, tx, cardID); err != nil {
+			return false, "", err
+		} else if stop != nil {
+			return false, "card review repeat stop is active", nil
 		}
 	} else if paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID); err != nil {
 		return false, "", err

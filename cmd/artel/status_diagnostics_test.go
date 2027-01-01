@@ -502,3 +502,272 @@ func TestStatusTaskResultPerCardBudgetDependencyAndProgressHints(t *testing.T) {
 		}
 	}
 }
+
+// Observable failure: artel status must show one shared request-level review
+// wait block for accepted legacy review_flow_v1 requests (with external
+// completion hint + addressee), concrete card #N repeat-stop/checking for
+// task_result_v1 (never claiming acceptance pre-acceptance), and closed_external
+// clearly as "закрыто внешне" (never "готово"/done).
+func TestStatusHonestReviewLegacySharedVsTaskResultCardAndExternalStates(t *testing.T) {
+	reqLegacy := uuid.NewV4().String()
+	legC1 := uuid.NewV4().String()
+	legC2 := uuid.NewV4().String()
+	reqTR := uuid.NewV4().String()
+	trStop := uuid.NewV4().String()
+	trCheck := uuid.NewV4().String()
+	reqClosedExt := uuid.NewV4().String()
+	limReason := "review round limit (5) reached with 1 gating finding"
+
+	report := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				ID: "card:" + legC1, Kind: "card", ProjectName: "demo",
+				RequestID: reqLegacy, RequestShortID: 200, RequestGoal: "Legacy multi-card accepted",
+				RequestState: "in_progress", ProtocolVersion: domain.RequestProtocolReviewFlow,
+				CardID: &legC1, CardShortID: 201, Title: "Legacy A", BoardStage: "done",
+				CardStage: strPtr("done"), CardReviewStatus: domain.CardReviewStatusAccepted,
+				RequestBlocked: true,
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: domain.Coordinator, Role: "coordinator",
+					BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_failed",
+					StopReason: &limReason,
+				},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+				},
+				ExternalCompletionRecorded: true,
+				ExternalCompletionRevision: strings.Repeat("e", 40),
+			},
+			{
+				ID: "card:" + legC2, Kind: "card", ProjectName: "demo",
+				RequestID: reqLegacy, RequestShortID: 200, RequestGoal: "Legacy multi-card accepted",
+				RequestState: "in_progress", ProtocolVersion: domain.RequestProtocolReviewFlow,
+				CardID: &legC2, CardShortID: 202, Title: "Legacy B", BoardStage: "done",
+				CardStage: strPtr("done"), CardReviewStatus: domain.CardReviewStatusAccepted,
+				RequestBlocked:             true,
+				ExternalCompletionRecorded: true,
+				ExternalCompletionRevision: strings.Repeat("e", 40),
+			},
+			{
+				ID: "card:" + trStop, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "MVP task_result_v1",
+				RequestState: "in_progress", ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID: &trStop, CardShortID: 211, Title: "Stopped Task", BoardStage: "review",
+				CardReviewStatus: domain.CardReviewStatusPendingReview,
+				Blocked: &store.KanbanBlocker{
+					Participant: trStop, Role: "developer", BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_failed",
+				},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 2, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3,
+					RepeatStopActive: true, RepeatStopCause: "heuristic repeat: auth.go",
+				},
+			},
+			{
+				ID: "card:" + trCheck, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "MVP task_result_v1",
+				RequestState: "in_progress", ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID: &trCheck, CardShortID: 212, Title: "Checking Task", BoardStage: "review",
+				ActiveReview: &store.OverviewReview{ID: "rev-chk", Round: 1, State: domain.RequestReviewRunning},
+			},
+			{
+				ID: "req:" + reqClosedExt, Kind: "request", ProjectName: "demo",
+				RequestID: reqClosedExt, RequestShortID: 220, RequestGoal: "Closed externally",
+				RequestState: domain.RequestClosedExternal, BoardStage: "closed_external",
+				ClosedExternal: true, ExternalCompletionRecorded: true, ExternalCompletionRevision: strings.Repeat("f", 40),
+			},
+		},
+	}
+
+	var out bytes.Buffer
+	if code := printStatusText(&out, report, "demo", store.ClosedFilterAll); code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"внешний результат записан (eeeeeeee) · ждёт закрытия извне · адресат: владелец · artelctl requests close-external --request " + reqLegacy + " --revision " + strings.Repeat("e", 40) + " (--block-event-id <EVT> | --expected-review-id <REV>) --reason \"<причина>\"",
+		"принято, ждёт решения по ревью · остановка: финальное ревью (review_failed)",
+		"остановка ревью задачи #211 (2/5 · повтор причины: heuristic repeat: auth.go) · не принята · адресат: владелец",
+		"проверяется: ревью задачи #212 (r1) · адресат: система",
+		"#220   [закрыто внешне  ]",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status output missing %q:\n%s", want, text)
+		}
+	}
+	// Legacy review_flow_v1 must show ONE shared request-level review block, NOT duplicate per card.
+	if got := strings.Count(text, "остановка: финальное ревью"); got != 1 {
+		t.Fatalf("expected exactly 1 shared request-level review block for legacy request, got %d:\n%s", got, text)
+	}
+	// Stopped unaccepted task_result_v1 line must never claim acceptance.
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "остановка ревью задачи #211") && strings.Contains(line, "принято") {
+			t.Fatalf("unaccepted task_result_v1 repeat-stop falsely claimed acceptance: %s", line)
+		}
+	}
+
+	// Real Kanban field combinations: (a) failed candidate_review tech-op alongside active RepeatStop
+	// must surface RepeatStop rather than generic tech-op failure, and (b) Exhausted=true alongside
+	// a running or passed final round must NEVER claim "лимит исчерпан · адресат: владелец".
+	cardCandStop := uuid.NewV4().String()
+	cardRunFinal := uuid.NewV4().String()
+	cardRunCandFinal := uuid.NewV4().String()
+	cardRunChecks := uuid.NewV4().String()
+	cardPassFinal := uuid.NewV4().String()
+	comboReport := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				ID: "card:" + cardCandStop, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Real combos", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardCandStop, CardShortID: 213, Title: "Cand Repeat Stop", BoardStage: "review",
+				ActiveTechOp: &domain.KanbanTechOpSummary{
+					ID: uuid.NewV4().String(), Kind: domain.TechOpKindCandidateReview,
+					Status: domain.TechOpStatusFailed, ErrorCode: "review_failed",
+				},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 2, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3,
+					RepeatStopActive: true, RepeatStopCause: "heuristic repeat: auth.go",
+				},
+			},
+			{
+				ID: "card:" + cardRunFinal, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Real combos", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardRunFinal, CardShortID: 214, Title: "Running 5/5 Final", BoardStage: "review",
+				ActiveReview: &store.OverviewReview{ID: "rev-5", Round: 5, State: domain.RequestReviewRunning},
+				LatestReview: &store.OverviewReview{ID: "rev-5", Round: 5, State: domain.RequestReviewRunning},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+				},
+			},
+			{
+				ID: "card:" + cardRunCandFinal, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Real combos", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardRunCandFinal, CardShortID: 216, Title: "Running 5/5 Cand Review", BoardStage: "review",
+				ActiveTechOp: &domain.KanbanTechOpSummary{
+					ID: uuid.NewV4().String(), Kind: domain.TechOpKindCandidateReview,
+					Status: domain.TechOpStatusRunning, AttemptNo: 2, BudgetConsumed: true,
+				},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+				},
+			},
+			{
+				ID: "card:" + cardRunChecks, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Real combos", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardRunChecks, CardShortID: 217, Title: "Running Card Checks", BoardStage: "testing",
+				StageDetail: "card_check", ActiveAcceptanceChecks: true,
+			},
+			{
+				ID: "card:" + cardPassFinal, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Real combos", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardPassFinal, CardShortID: 215, Title: "Passed 5/5 Final", BoardStage: "review",
+				LatestReview: &store.OverviewReview{ID: "rev-5p", Round: 5, State: domain.RequestReviewPassed},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+				},
+			},
+		},
+	}
+	var comboOut bytes.Buffer
+	printStatusText(&comboOut, comboReport, "demo", store.ClosedFilterRecent)
+	comboText := comboOut.String()
+	if !strings.Contains(comboText, "остановка ревью задачи #213 (2/5 · повтор причины: heuristic repeat: auth.go)") {
+		t.Fatalf("failed candidate_review tech-op hid repeat-stop in status:\n%s", comboText)
+	}
+	if !strings.Contains(comboText, "проверяется: ревью задачи #214 (r5)") {
+		t.Fatalf("running 5/5 card review must show проверяется, got:\n%s", comboText)
+	}
+	if !strings.Contains(comboText, "проверяется: ревью кандидата задачи #216 (a2)") {
+		t.Fatalf("running 5/5 candidate_review must show проверяется, got:\n%s", comboText)
+	}
+	if !strings.Contains(comboText, "проверяется: приёмочные проверки задачи #217") {
+		t.Fatalf("active card_check acceptance checks must show проверяется, got:\n%s", comboText)
+	}
+	if strings.Contains(comboText, "лимит исчерпан") {
+		t.Fatalf("running or passed 5/5 review/candidate_review must NOT print лимит исчерпан:\n%s", comboText)
+	}
+
+	// Stale v1 pass (CurrentCandidatePassed=false) on resubmitted v2 (even on same SHA)
+	// MUST surface exhausted-budget owner recovery guidance when no review block exists,
+	// whereas optional review (ReviewRequired=false) without repeat-stop must NOT demand
+	// an owner grant (while active repeat-stop in optional review STILL surfaces).
+	cardStalePass := uuid.NewV4().String()
+	cardOptExhausted := uuid.NewV4().String()
+	cardOptRepeatStop := uuid.NewV4().String()
+	passedFalse := false
+	passedTrue := true
+	reqFalse := false
+	reqTrue := true
+	staleReport := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				ID: "card:" + cardStalePass, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Stale pass", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardStalePass, CardShortID: 218, Title: "Resubmitted v2 Same SHA", BoardStage: "review",
+				CardRevision: strings.Repeat("1", 40),
+				LatestReview: &store.OverviewReview{ID: "rev-1", Round: 1, State: domain.RequestReviewPassed, Revision: strings.Repeat("1", 40)},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ReviewRequired: &reqTrue,
+					ConsumedRounds: 1, EffectiveMaxRounds: 1, OwnerGrantsRemaining: 3, Exhausted: true,
+					CurrentCandidatePassed: &passedFalse,
+				},
+			},
+			{
+				ID: "card:" + cardPassFinal, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Stale pass", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardPassFinal, CardShortID: 219, Title: "Passed Current v1", BoardStage: "review",
+				CardRevision: strings.Repeat("2", 40),
+				LatestReview: &store.OverviewReview{ID: "rev-2", Round: 1, State: domain.RequestReviewPassed, Revision: strings.Repeat("2", 40)},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ReviewRequired: &reqTrue,
+					ConsumedRounds: 1, EffectiveMaxRounds: 1, OwnerGrantsRemaining: 3, Exhausted: true,
+					CurrentCandidatePassed: &passedTrue,
+				},
+			},
+			{
+				ID: "card:" + cardOptExhausted, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Stale pass", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardOptExhausted, CardShortID: 221, Title: "Optional Cand Review Passed", BoardStage: "review",
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ReviewRequired: &reqFalse,
+					ConsumedRounds: 1, EffectiveMaxRounds: 1, OwnerGrantsRemaining: 3, Exhausted: true,
+					CurrentCandidatePassed: &passedFalse,
+				},
+			},
+			{
+				ID: "card:" + cardOptRepeatStop, Kind: "card", ProjectName: "demo",
+				RequestID: reqTR, RequestShortID: 210, RequestGoal: "Stale pass", RequestState: "in_progress",
+				ProtocolVersion: domain.RequestProtocolTaskResult,
+				CardID:          &cardOptRepeatStop, CardShortID: 222, Title: "Optional Repeat Stop", BoardStage: "review",
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ReviewRequired: &reqFalse,
+					ConsumedRounds: 2, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3,
+					RepeatStopActive: true, RepeatStopCause: "heuristic repeat: opt.go",
+				},
+			},
+		},
+	}
+	var staleOut bytes.Buffer
+	printStatusText(&staleOut, staleReport, "demo", store.ClosedFilterRecent)
+	staleText := staleOut.String()
+	wantStale := "ревью задачи 1/1 · лимит исчерпан · осталось грантов: 3 · бюджет: artelctl requests review-budget --request " + reqTR + " --card " + cardStalePass + " · не принята · адресат: владелец"
+	if !strings.Contains(staleText, wantStale) {
+		t.Fatalf("stale v1 pass on v2 must show exhausted owner hint %q:\n%s", wantStale, staleText)
+	}
+	if strings.Contains(staleText, "--card "+cardPassFinal) {
+		t.Fatalf("current passed v1 must NOT print exhausted owner hint:\n%s", staleText)
+	}
+	if strings.Contains(staleText, "--card "+cardOptExhausted) {
+		t.Fatalf("optional review (review_required=false) without repeat-stop must NOT print exhausted owner hint:\n%s", staleText)
+	}
+	if !strings.Contains(staleText, "остановка ревью задачи #222 (2/5 · повтор причины: heuristic repeat: opt.go)") {
+		t.Fatalf("optional review with active repeat-stop MUST still surface repeat-stop hint:\n%s", staleText)
+	}
+}

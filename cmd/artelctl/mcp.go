@@ -1560,7 +1560,7 @@ var mcpToolCatalog = []mcpToolSpec{
 			"consultation": mcpBoolProp("Hold card in consultation=pending before development"),
 			"spec": map[string]any{
 				"type":        "object",
-				"description": "Required under task_result_v1 (optional in legacy protocols): executable deliverable contract with required expected_result, acceptance_criteria, and verification_method, plus optional subject, deliverable_kind (git|artifact), and delivery_target (local|mr).",
+				"description": "Required under task_result_v1 (optional in legacy protocols): executable deliverable contract with required expected_result, acceptance_criteria, and verification_method, plus optional subject, deliverable_kind (git|artifact), delivery_target (local|mr), manual_fallback, and exclusions.",
 				"properties": map[string]any{
 					"subject":             mcpStrProp("Optional subject/scope summary"),
 					"expected_result":     mcpStrProp("Required under task_result_v1: concrete independently acceptable outcome"),
@@ -1568,6 +1568,8 @@ var mcpToolCatalog = []mcpToolSpec{
 					"delivery_target":     mcpStrProp("Optional: local (default) or mr (git tasks only)"),
 					"acceptance_criteria": mcpStrProp("Required under task_result_v1: non-empty acceptance criteria description string"),
 					"verification_method": mcpStrProp("Required under task_result_v1: how the result is verified before acceptance"),
+					"manual_fallback":     mcpStrProp("Optional: explicitly permitted clean-failure manual continuation path (only before partial state writes)"),
+					"exclusions":          mcpStrProp("Optional: explicit scope exclusions that are out of scope for this task"),
 				},
 			},
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),

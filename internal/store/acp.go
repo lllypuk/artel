@@ -471,6 +471,20 @@ func (t *requestTx) upsertWakeAssignment(recipient string, isOwnerMsg bool) erro
 	return err
 }
 
+func (t *requestTx) canOwnerMessageReleaseBlockTx(recipient string) (bool, error) {
+	if t.Actor != domain.RequestOwner || t.Action != "message" {
+		return false, nil
+	}
+	if t.request.UsesTaskResult() && observerUUID(recipient) {
+		if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, recipient); err != nil {
+			return false, err
+		} else if stop != nil {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	var wasBlocked bool
 	if t.Actor == domain.RequestOwner && t.Action == "message" {
@@ -479,8 +493,12 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 			return err
 		}
 	}
-	// Only an owner's addressed message releases a blocked assignment.
-	isOwnerMsg := t.Actor == domain.RequestOwner && t.Action == "message"
+	// Only an owner's addressed message releases a blocked assignment, and
+	// NEVER releases an assignment held by an active per-card repeat-cause stop.
+	isOwnerMsg, err := t.canOwnerMessageReleaseBlockTx(recipient)
+	if err != nil {
+		return err
+	}
 	if err := t.upsertWakeAssignment(recipient, isOwnerMsg); err != nil {
 		return err
 	}
@@ -645,6 +663,10 @@ func inspectHandoffStateExcludingParticipantTx(ctx context.Context, tx *sql.Tx, 
        AND coalesce((SELECT crv.state FROM card_reviews crv WHERE crv.card_id=c.id ORDER BY crv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
      )
      AND NOT EXISTS (
+      SELECT 1 FROM card_review_repeat_stops crr
+      WHERE crr.card_id=c.id AND crr.state='active'
+     )
+     AND NOT EXISTS (
       SELECT 1 FROM request_decisions cd
       JOIN card_reviews crv ON crv.request_id=c.request_id AND crv.id=coalesce(json_extract(cd.record,'$.review_id'),'')
       WHERE cd.request_id=c.request_id AND crv.card_id=c.id AND json_extract(cd.record,'$.choice')=''
@@ -670,6 +692,10 @@ func inspectHandoffStateExcludingParticipantTx(ctx context.Context, tx *sql.Tx, 
        WHERE crp.card_id=cw.id
         AND crp.review_id=(SELECT crv.id FROM card_reviews crv WHERE crv.card_id=cw.id ORDER BY crv.round DESC LIMIT 1)
         AND coalesce((SELECT crv.state FROM card_reviews crv WHERE crv.card_id=cw.id ORDER BY crv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+      )
+      OR EXISTS(
+       SELECT 1 FROM card_review_repeat_stops crr
+       WHERE crr.card_id=cw.id AND crr.state='active'
       )
       OR EXISTS(
        SELECT 1 FROM request_decisions cd
@@ -1045,6 +1071,10 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
     WHERE crp.card_id=a.participant AND crp.mode='paused'
      AND crp.review_id=(SELECT crv.id FROM card_reviews crv WHERE crv.card_id=a.participant ORDER BY crv.round DESC LIMIT 1)
      AND coalesce((SELECT crv.state FROM card_reviews crv WHERE crv.card_id=a.participant ORDER BY crv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+   )
+   AND NOT EXISTS (
+    SELECT 1 FROM card_review_repeat_stops crr
+    WHERE crr.card_id=a.participant AND crr.state='active'
    )
    AND NOT EXISTS (SELECT 1 FROM card_acceptance_runs cac WHERE cac.card_id=a.participant AND cac.state IN ('queued','running') AND cac.superseded_by='')
    AND NOT EXISTS (SELECT 1 FROM request_tech_ops cto WHERE cto.request_id=r.id AND cto.card_id=a.participant AND cto.status IN ('queued','running'))

@@ -36,21 +36,31 @@ type RequestReviewSources struct {
 	Degraded []string `json:"degraded"`
 }
 
-// RequestReviewFinding stores a bounded finding produced by revmux.
+// RequestReviewFinding stores a bounded finding produced by revmux, plus
+// optional deterministic Artel-side analysis annotations (clearly separated
+// from native revmux fields via ContractBoundary).
 type RequestReviewFinding struct {
-	ID         string   `json:"id"`
-	File       string   `json:"file"`
-	Line       int      `json:"line"`
-	EndLine    int      `json:"end_line"`
-	Severity   string   `json:"severity"`
-	Confidence int      `json:"confidence"`
-	Title      string   `json:"title"`
-	Body       string   `json:"body"`
-	Fix        string   `json:"fix"`
-	Verdict    string   `json:"verdict"`
-	Reason     string   `json:"reason"`
-	Sources    []string `json:"sources"`
-	Lenses     []string `json:"lenses"`
+	ID                 string   `json:"id"`
+	File               string   `json:"file"`
+	Line               int      `json:"line"`
+	EndLine            int      `json:"end_line"`
+	Severity           string   `json:"severity"`
+	Confidence         int      `json:"confidence"`
+	Title              string   `json:"title"`
+	Body               string   `json:"body"`
+	Fix                string   `json:"fix"`
+	Verdict            string   `json:"verdict"`
+	Reason             string   `json:"reason"`
+	Sources            []string `json:"sources"`
+	Lenses             []string `json:"lenses"`
+	Classification     string   `json:"classification,omitempty"`
+	Surface            string   `json:"surface,omitempty"`
+	EvidenceMode       string   `json:"evidence_mode,omitempty"`
+	CauseKey           string   `json:"cause_key,omitempty"`
+	FingerprintVersion string   `json:"fingerprint_version,omitempty"`
+	Lineage            string   `json:"lineage,omitempty"`
+	PriorReviewID      string   `json:"prior_review_id,omitempty"`
+	PriorFindingID     string   `json:"prior_finding_id,omitempty"`
 }
 
 // RequestReviewOpenQuestion stores an open question emitted by revmux synthesis.
@@ -127,6 +137,7 @@ type RequestReview struct {
 	Findings          []RequestReviewFinding      `json:"findings"`
 	OpenQuestions     []RequestReviewOpenQuestion `json:"open_questions,omitempty"`
 	FindingsTruncated bool                        `json:"findings_truncated,omitempty"`
+	ContractBoundary  *ReviewContractBoundary     `json:"contract_boundary,omitempty"`
 	Diagnostic        *RequestReviewDiagnostic    `json:"diagnostic,omitempty"`
 	StopReason        string                      `json:"stop_reason,omitempty"`
 	CreatedAt         string                      `json:"created_at"`
@@ -277,14 +288,20 @@ type RequestReviewPauseClearResult struct {
 }
 
 // KanbanReviewBudgetSummary is a compact read-only projection attached to open
-// Kanban rows when mandatory review budget is exhausted or owner-paused.
+// Kanban rows when mandatory review budget is exhausted, owner-paused, or
+// repeat-cause stopped.
 type KanbanReviewBudgetSummary struct {
-	ConsumedRounds       int    `json:"consumed_rounds"`
-	EffectiveMaxRounds   int    `json:"effective_max_rounds"`
-	OwnerGrantsRemaining int    `json:"owner_grants_remaining"`
-	Exhausted            bool   `json:"exhausted"`
-	PauseMode            string `json:"pause_mode,omitempty"`
-	PausedReviewID       string `json:"paused_review_id,omitempty"`
+	ReviewRequired         *bool  `json:"review_required,omitempty"`
+	ConsumedRounds         int    `json:"consumed_rounds"`
+	EffectiveMaxRounds     int    `json:"effective_max_rounds"`
+	OwnerGrantsRemaining   int    `json:"owner_grants_remaining"`
+	Exhausted              bool   `json:"exhausted"`
+	CurrentCandidatePassed *bool  `json:"current_candidate_passed,omitempty"`
+	PauseMode              string `json:"pause_mode,omitempty"`
+	PausedReviewID         string `json:"paused_review_id,omitempty"`
+	RepeatStopActive       bool   `json:"repeat_stop_active,omitempty"`
+	RepeatStopID           string `json:"repeat_stop_id,omitempty"`
+	RepeatStopCause        string `json:"repeat_stop_cause,omitempty"`
 }
 
 // RequestReviewBudget separates mandatory review budget consumption and

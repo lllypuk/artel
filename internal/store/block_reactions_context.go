@@ -102,8 +102,16 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 }
 
 func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
-	if rv.Diagnostic != nil && rv.Diagnostic.NextStep == "review_round_limit_reached" {
-		return true
+	if rv.Diagnostic != nil {
+		if rv.Diagnostic.ReasonCode == "repeat_cause_stopped" || rv.Diagnostic.NextStep == "owner_review_repeat_stop" {
+			return false
+		}
+		if rv.Diagnostic.NextStep == "review_round_limit_reached" {
+			return true
+		}
+	}
+	if strings.Contains(rv.StopReason, "repeat-stop") || strings.Contains(rv.StopReason, "repeated cause") {
+		return false
 	}
 	if strings.Contains(rv.StopReason, "review round limit") || strings.Contains(rv.StopReason, "round limit") {
 		return true
@@ -147,40 +155,46 @@ func sanitizeFindingSeverityCounts(findings []domain.RequestReviewFinding) map[s
 	return counts
 }
 
-func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (*domain.BlockReactionReviewContext, string, error) {
+func lookupReviewForBlockContextTx(ctx context.Context, tx *sql.Tx, requestID, reviewID string) (rv domain.RequestReview, cardID string, totalRounds int, found bool, err error) {
 	var raw []byte
-	var rv domain.RequestReview
-	var cardID string
-	var totalRounds int
-	err := tx.QueryRowContext(ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", r.RequestID, r.ReviewID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		if hasCardRev, hErr := hasTable(ctx, tx, "card_reviews"); hErr == nil && hasCardRev {
-			var cardRaw []byte
-			if cErr := tx.QueryRowContext(ctx, "SELECT record FROM card_reviews WHERE request_id=? AND id=?", r.RequestID, r.ReviewID).Scan(&cardRaw); cErr == nil {
-				var crv domain.CardReview
-				if uErr := json.Unmarshal(cardRaw, &crv); uErr != nil {
-					return nil, "", uErr
-				}
-				cardID = crv.CardID
-				rv = cardReviewToRequestReviewProjection(crv)
-				totalRounds, cErr = countCardUsedReviewRoundsTx(ctx, tx, r.RequestID, crv.CardID)
-				if cErr != nil {
-					return nil, "", cErr
-				}
-				err = nil
-			}
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, domain.BlockCauseReviewError, nil
-		}
-	} else if err == nil {
+	err = tx.QueryRowContext(ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", requestID, reviewID).Scan(&raw)
+	if err == nil {
 		if uErr := json.Unmarshal(raw, &rv); uErr != nil {
-			return nil, "", uErr
+			return domain.RequestReview{}, "", 0, false, uErr
 		}
-		totalRounds, err = countUsedReviewRoundsTx(ctx, tx, r.RequestID)
+		totalRounds, err = countUsedReviewRoundsTx(ctx, tx, requestID)
+		return rv, "", totalRounds, true, err
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return domain.RequestReview{}, "", 0, false, err
+	}
+	if hasCardRev, hErr := hasTable(ctx, tx, "card_reviews"); hErr == nil && hasCardRev {
+		var cardRaw []byte
+		if cErr := tx.QueryRowContext(ctx, "SELECT record FROM card_reviews WHERE request_id=? AND id=?", requestID, reviewID).Scan(&cardRaw); cErr == nil {
+			var crv domain.CardReview
+			if uErr := json.Unmarshal(cardRaw, &crv); uErr != nil {
+				return domain.RequestReview{}, "", 0, false, uErr
+			}
+			totalRounds, cErr = countCardUsedReviewRoundsTx(ctx, tx, requestID, crv.CardID)
+			return cardReviewToRequestReviewProjection(crv), crv.CardID, totalRounds, true, cErr
+		}
+	}
+	if syn, ok, sErr := loadCandidateRepeatStopAsCardReviewTx(ctx, tx, requestID, "", reviewID); sErr != nil {
+		return domain.RequestReview{}, "", 0, false, sErr
+	} else if ok {
+		totalRounds, cErr := countCardUsedReviewRoundsTx(ctx, tx, requestID, syn.CardID)
+		return cardReviewToRequestReviewProjection(syn), syn.CardID, totalRounds, true, cErr
+	}
+	return domain.RequestReview{}, "", 0, false, nil
+}
+
+func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (*domain.BlockReactionReviewContext, string, error) {
+	rv, cardID, totalRounds, found, err := lookupReviewForBlockContextTx(ctx, tx, r.RequestID, r.ReviewID)
 	if err != nil {
 		return nil, "", err
+	}
+	if !found {
+		return nil, domain.BlockCauseReviewError, nil
 	}
 	limitReached := reviewRoundLimitReached(rv, r.Participant)
 	causeCode := classifyReviewBlockCause(rv, limitReached)

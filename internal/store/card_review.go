@@ -118,6 +118,13 @@ func (t *requestTx) validateReviewFlowMoveWithPolicy(c domain.RequestCard, in Re
 	if c.InConsultation() {
 		return nil, "", domain.Conflict("card requires coordinator approval after planning consultation")
 	}
+	if t.request.UsesTaskResult() {
+		if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, c.ID); err != nil {
+			return nil, "", err
+		} else if stop != nil {
+			return nil, "", domain.Conflict("card review is stopped after repeated findings; clear repeat stop via review-repeat-clear before moving card")
+		}
+	}
 	if err := validateReviewFlowCardStatus(c, in); err != nil {
 		return nil, "", err
 	}
@@ -450,6 +457,11 @@ func (t *requestTx) rejectPausedReviewReworkTx(in RequestInput) error {
 		}
 		if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
 			return domain.Conflict("card review is paused; switch to local_rework or clear pause before requesting rework")
+		}
+		if stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, t.CardID); err != nil {
+			return err
+		} else if stop != nil {
+			return domain.Conflict("card review is stopped after repeated findings; clear repeat stop via review-repeat-clear before requesting rework")
 		}
 		return nil
 	}

@@ -41,9 +41,21 @@ func loadCardReviewsTx(ctx context.Context, tx *sql.Tx, requestID, cardID string
 }
 
 func loadCardReviewByIDTx(ctx context.Context, tx *sql.Tx, requestID, cardID, reviewID string) (domain.CardReview, error) {
-	return requestRecord[domain.CardReview](tx.QueryRowContext(ctx,
+	rv, err := requestRecord[domain.CardReview](tx.QueryRowContext(ctx,
 		`SELECT record FROM card_reviews WHERE request_id=? AND card_id=? AND id=?`,
 		requestID, cardID, reviewID))
+	if err == nil {
+		return rv, nil
+	}
+	var dErr *domain.Error
+	if errors.As(err, &dErr) && dErr.Code == "not_found" {
+		if syn, found, sErr := loadCandidateRepeatStopAsCardReviewTx(ctx, tx, requestID, cardID, reviewID); sErr != nil {
+			return domain.CardReview{}, sErr
+		} else if found {
+			return syn, nil
+		}
+	}
+	return domain.CardReview{}, err
 }
 
 func hasActiveCardReviewTx(ctx context.Context, tx *sql.Tx, cardID string) (bool, error) {
@@ -460,6 +472,11 @@ func (t *requestTx) validateCardReviewStateFences(cardID string) error {
 	} else if activePause != nil {
 		return domain.Conflict("card review is paused; resume pause or use card review-continue with expected_pause_id")
 	}
+	if activeStop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, cardID); err != nil {
+		return err
+	} else if activeStop != nil {
+		return domain.Conflict("card review is stopped after repeated findings; owner must clear repeat stop before requesting review")
+	}
 	if err := t.checkCardActiveWorkflowFencesTx(cardID); err != nil {
 		return err
 	}
@@ -532,6 +549,11 @@ func (t *requestTx) validateCardReview(in RequestInput, policy ReviewPolicy) (do
 	cycle, err := resolveCardReviewCycleAndRetry(baseRev, in.Revision, in.RetryOf, latest.ResultVersion, history)
 	if err != nil {
 		return domain.CardReview{}, RequestWorkspace{}, nil, err
+	}
+	if stoppedHead, err := hasRepeatStopForCardHeadTx(t.ctx, t.tx, c.ID, in.Revision); err != nil {
+		return domain.CardReview{}, RequestWorkspace{}, nil, err
+	} else if stoppedHead {
+		return domain.CardReview{}, RequestWorkspace{}, nil, domain.Conflict("blocking review findings require a new revision before another card review")
 	}
 	profile, task, run := selectCardReviewProfileAndName(c.ID, cycle, in.RetryOf, history, policy)
 	depRevs, err := loadCardDepAcceptedGitRevsTx(t.ctx, t.tx, t.RequestID, c.DependsOn)
@@ -636,6 +658,27 @@ func supersedeCardReviewNotificationsTx(ctx context.Context, tx *sql.Tx, request
 	if err != nil || !exists {
 		return err
 	}
+	hasStops, err := hasTable(ctx, tx, "card_review_repeat_stops")
+	if err != nil {
+		return err
+	}
+	if hasStops {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE request_notifications SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=?
+   AND (review_id IN (SELECT id FROM card_reviews WHERE request_id=? AND card_id=?) OR review_id IN (SELECT review_id FROM card_review_repeat_stops WHERE request_id=? AND card_id=?))
+   AND state='pending'`,
+			now, reason, now, requestID, domain.NotificationKindWorkBlocked, domain.RequestBlockSourceReview, requestID, cardID, requestID, cardID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx,
+			`UPDATE request_notifications SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=?
+   AND (review_id IN (SELECT id FROM card_reviews WHERE request_id=? AND card_id=?) OR review_id IN (SELECT review_id FROM card_review_repeat_stops WHERE request_id=? AND card_id=?))
+   AND state IN ('delivering','unknown','queued') AND superseded_at IS NULL`,
+			now, reason, now, requestID, domain.NotificationKindWorkBlocked, domain.RequestBlockSourceReview, requestID, cardID, requestID, cardID)
+		return err
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_notifications SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
  WHERE request_id=? AND kind=? AND block_source=?
@@ -658,6 +701,27 @@ func supersedeCardReviewCallbacksTx(ctx context.Context, tx *sql.Tx, requestID, 
 	if err != nil || !exists {
 		return err
 	}
+	hasStops, err := hasTable(ctx, tx, "card_review_repeat_stops")
+	if err != nil {
+		return err
+	}
+	if hasStops {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE request_callbacks SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=?
+   AND (review_id IN (SELECT id FROM card_reviews WHERE request_id=? AND card_id=?) OR review_id IN (SELECT review_id FROM card_review_repeat_stops WHERE request_id=? AND card_id=?))
+   AND state='pending'`,
+			now, reason, now, requestID, domain.CallbackKindWorkBlocked, domain.RequestBlockSourceReview, requestID, cardID, requestID, cardID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx,
+			`UPDATE request_callbacks SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=?
+   AND (review_id IN (SELECT id FROM card_reviews WHERE request_id=? AND card_id=?) OR review_id IN (SELECT review_id FROM card_review_repeat_stops WHERE request_id=? AND card_id=?))
+   AND state IN ('dispatching','unknown','accepted','processing') AND superseded_at IS NULL`,
+			now, reason, now, requestID, domain.CallbackKindWorkBlocked, domain.RequestBlockSourceReview, requestID, cardID, requestID, cardID)
+		return err
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_callbacks SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
  WHERE request_id=? AND kind=? AND block_source=?
@@ -678,6 +742,28 @@ func supersedeCardReviewCallbacksTx(ctx context.Context, tx *sql.Tx, requestID, 
 func supersedeCardReviewReactionsTx(ctx context.Context, tx *sql.Tx, requestID, cardID, now, reason string) error {
 	exists, err := hasTable(ctx, tx, "block_reactions")
 	if err != nil || !exists {
+		return err
+	}
+	hasStops, err := hasTable(ctx, tx, "card_review_repeat_stops")
+	if err != nil {
+		return err
+	}
+	if hasStops {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE block_reactions SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND block_source=?
+   AND (review_id IN (SELECT id FROM card_reviews WHERE request_id=? AND card_id=?) OR review_id IN (SELECT review_id FROM card_review_repeat_stops WHERE request_id=? AND card_id=?))
+   AND state IN ('pending','received')`,
+			now, reason, now, requestID, domain.RequestBlockSourceReview, requestID, cardID, requestID, cardID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx,
+			`UPDATE block_reactions SET superseded_at=COALESCE(superseded_at,?), superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND block_source=?
+   AND (review_id IN (SELECT id FROM card_reviews WHERE request_id=? AND card_id=?) OR review_id IN (SELECT review_id FROM card_review_repeat_stops WHERE request_id=? AND card_id=?))
+   AND state IN ('analyzing','unknown','recommended')
+   AND (superseded_at IS NULL OR superseded_reason=?)`,
+			now, reason, now, requestID, domain.RequestBlockSourceReview, requestID, cardID, requestID, cardID, domain.BlockReactionSupersededBindingRevoked)
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -707,7 +793,7 @@ func insertCardReviewBlockedEventTx(
 	now, reviewID string,
 	state domain.RequestReviewState,
 	participant string,
-) error {
+) (string, error) {
 	eventID := uuid.NewV4().String()
 	sourceID := domain.CardReviewSourceID(cardID, reviewID)
 	if err := insertRequestEventTx(ctx, tx, domain.RequestEvent{
@@ -723,7 +809,7 @@ func insertCardReviewBlockedEventTx(
 		ReviewID:      reviewID,
 		ReviewState:   string(state),
 	}); err != nil {
-		return err
+		return "", err
 	}
 	if err := materializeNotificationForActiveBindingTx(ctx, tx, requestID, now, notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
@@ -734,7 +820,7 @@ func insertCardReviewBlockedEventTx(
 		ReviewState: string(state),
 		EventID:     eventID,
 	}); err != nil {
-		return err
+		return "", err
 	}
 	if err := materializeCallbackForActiveBindingTx(ctx, tx, clients, requestID, now, callbackCandidate{
 		Kind:        domain.CallbackKindWorkBlocked,
@@ -745,16 +831,19 @@ func insertCardReviewBlockedEventTx(
 		ReviewState: string(state),
 		EventID:     eventID,
 	}); err != nil {
-		return err
+		return "", err
 	}
-	return materializeBlockReactionsForActiveBindingsTx(ctx, tx, requestID, now, blockReactionCandidate{
+	if err := materializeBlockReactionsForActiveBindingsTx(ctx, tx, requestID, now, blockReactionCandidate{
 		SourceID:    sourceID,
 		BlockSource: domain.RequestBlockSourceReview,
 		Participant: participant,
 		ReviewID:    reviewID,
 		ReviewState: string(state),
 		EventID:     eventID,
-	})
+	}); err != nil {
+		return "", err
+	}
+	return eventID, nil
 }
 
 func blockCardReviewAssignmentTx(ctx context.Context, tx *sql.Tx, requestID, cardID string) error {
@@ -771,6 +860,7 @@ func wakeCoordinatorForCardReviewTx(ctx context.Context, tx *sql.Tx, requestID s
 
 type cardReviewCandidate struct {
 	review      domain.CardReview
+	request     domain.Request
 	projectID   string
 	projectRoot string
 	requestGoal string
@@ -807,6 +897,7 @@ func loadPendingCardReviewByIDTx(ctx context.Context, tx *sql.Tx, reviewID strin
 	}
 	return &cardReviewCandidate{
 		review:      rv,
+		request:     req,
 		projectID:   projID,
 		projectRoot: projRoot,
 		requestGoal: req.Goal,
@@ -888,7 +979,8 @@ func stopStalePendingCardReviewTx(ctx context.Context, tx *sql.Tx, clients *doma
 	if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {
 		return err
 	}
-	return insertCardReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, cand.projectID, rv.CardID, rv.ResultVersion, now, rv.ID, domain.RequestReviewError, rv.CardID)
+	_, err = insertCardReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, cand.projectID, rv.CardID, rv.ResultVersion, now, rv.ID, domain.RequestReviewError, rv.CardID)
+	return err
 }
 
 func cardReviewToRequestReviewProjection(rv domain.CardReview) domain.RequestReview {
@@ -935,6 +1027,14 @@ func claimCardReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return nil, false, err
 	}
+	contract, err := buildCardReviewContractTx(
+		ctx, tx, cand.request,
+		cand.review.CardID, cand.review.ResultVersion, cand.review.CardVersion,
+		cand.review.HeadRevision, cand.review.ID,
+	)
+	if err != nil {
+		return nil, false, err
+	}
 	if _, err := tx.ExecContext(ctx, "UPDATE acp_request_queue SET served=1,last_turn="+nextProjectQueueTurnSQL+" WHERE request_id=?", projectID, projectID, cand.review.RequestID); err != nil {
 		return nil, false, err
 	}
@@ -946,6 +1046,8 @@ func claimCardReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain
 		ProjectRoot:   cand.projectRoot,
 		Workspace:     cardWS,
 		RequestGoal:   cand.requestGoal,
+		ReviewPolicy:  cand.request.EffectiveReviewPolicy(),
+		TaskContract:  contract,
 		CardTitles:    []string{cand.cardTitle},
 		Claim:         claim,
 		TaskMaxRounds: taskMaxRounds,
@@ -1009,7 +1111,7 @@ func ensureCardReviewDiagnostic(rv *domain.CardReview, maxRounds int) *domain.Re
 	return rv.Diagnostic
 }
 
-func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.CardReview, effectiveMax int, now string) error {
+func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, req domain.Request, rv *domain.CardReview, repeatMatch *domain.CardReviewRepeatMatch, effectiveMax int, now string) error {
 	candRounds, err := countCardConsumedCandidateReviewRoundsTx(ctx, tx, rv.RequestID, rv.CardID)
 	if err != nil {
 		return err
@@ -1025,7 +1127,11 @@ func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *d
 				diag.NextStep = "review_round_limit_reached"
 			}
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached with %d gating finding(s)", effectiveMax, rv.GatingCount)
-			return stopCardReviewRoundTx(ctx, tx, clients, rv, now, fmt.Sprintf("Card %s review round %d (%s) stopped: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewFailed)
+			_, err := stopCardReviewRoundTx(ctx, tx, clients, rv, now, fmt.Sprintf("Card %s review round %d (%s) stopped: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewFailed)
+			return err
+		}
+		if req.UsesMVPReviewPolicy() && repeatMatch != nil {
+			return stopCardReviewForRepeatCauseTx(ctx, tx, clients, rv, repeatMatch, now)
 		}
 		return wakeCoordinatorForCardReviewTx(ctx, tx, rv.RequestID)
 	case domain.RequestReviewDegraded:
@@ -1034,7 +1140,8 @@ func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *d
 				diag.NextStep = "review_round_limit_reached"
 			}
 			rv.StopReason = rewriteStopReasonForRoundLimit(rv.StopReason, effectiveMax, fmt.Sprintf("review round limit (%d) reached after incomplete report", effectiveMax))
-			return stopCardReviewRoundTx(ctx, tx, clients, rv, now, fmt.Sprintf("Card %s review round %d (%s) stopped: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewDegraded)
+			_, err := stopCardReviewRoundTx(ctx, tx, clients, rv, now, fmt.Sprintf("Card %s review round %d (%s) stopped: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewDegraded)
+			return err
 		}
 		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Card %s review round %d (%s) returned an incomplete report. Coordinator may request an explicit --retry-of retry.", rv.CardID, rv.Round, rv.ID)); err != nil {
 			return err
@@ -1042,7 +1149,8 @@ func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *d
 		if err := wakeCoordinatorForCardReviewTx(ctx, tx, rv.RequestID); err != nil {
 			return err
 		}
-		return insertCardReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, "", rv.CardID, rv.ResultVersion, now, rv.ID, domain.RequestReviewDegraded, "")
+		_, err := insertCardReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, "", rv.CardID, rv.ResultVersion, now, rv.ID, domain.RequestReviewDegraded, "")
+		return err
 	default:
 		if rv.StopReason == "" {
 			rv.StopReason = "revmux card review failed"
@@ -1057,23 +1165,25 @@ func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *d
 		if rv.State == domain.RequestReviewInterrupted {
 			state = domain.RequestReviewInterrupted
 		}
-		return stopCardReviewRoundTx(ctx, tx, clients, rv, now, fmt.Sprintf("Card %s review round %d (%s) blocked: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), state)
+		_, err := stopCardReviewRoundTx(ctx, tx, clients, rv, now, fmt.Sprintf("Card %s review round %d (%s) blocked: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), state)
+		return err
 	}
 }
 
-func stopCardReviewRoundTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.CardReview, now, notice string, eventState domain.RequestReviewState) error {
+func stopCardReviewRoundTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.CardReview, now, notice string, eventState domain.RequestReviewState) (string, error) {
 	if err := blockCardReviewAssignmentTx(ctx, tx, rv.RequestID, rv.CardID); err != nil {
-		return err
+		return "", err
 	}
 	if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {
-		return err
+		return "", err
 	}
 	return insertCardReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, "", rv.CardID, rv.ResultVersion, now, rv.ID, eventState, rv.CardID)
 }
 
 // FinishCardReview atomically commits the outcome of a running per-card revmux
-// round, blocking ONLY that card on failure/exhaustion while waking the
-// coordinator on pass or non-exhausted findings.
+// round, blocking ONLY that card on failure/exhaustion or an MVP repeat-cause
+// stop (without waking the coordinator) while waking the coordinator on pass
+// or non-exhausted findings that do not trigger a repeat-cause stop.
 func (s *Store) FinishCardReview(ctx context.Context, claimed *ClaimedReview, finish ReviewFinish, maxRounds int) (domain.CardReview, error) {
 	if claimed == nil || claimed.Claim == "" || claimed.CardID == "" {
 		return domain.CardReview{}, ErrReviewClaimMismatch
@@ -1137,7 +1247,11 @@ func (s *Store) FinishCardReview(ctx context.Context, claimed *ClaimedReview, fi
 	rv.MaxRounds = effectiveMax
 	rv.FinishedAt = now
 
-	if err := applyCardReviewOutcomeEffectsTx(ctx, tx, s.CallbackClients(), &rv, effectiveMax, now); err != nil {
+	req, repeatMatch, err := annotateFinishedCardReviewTx(ctx, tx, &rv)
+	if err != nil {
+		return domain.CardReview{}, err
+	}
+	if err := applyCardReviewOutcomeEffectsTx(ctx, tx, s.CallbackClients(), req, &rv, repeatMatch, effectiveMax, now); err != nil {
 		return domain.CardReview{}, err
 	}
 	updated, err := json.Marshal(rv)
@@ -1152,6 +1266,18 @@ func (s *Store) FinishCardReview(ctx context.Context, claimed *ClaimedReview, fi
 		return domain.CardReview{}, ErrReviewClaimMismatch
 	}
 	return rv, tx.Commit()
+}
+
+func annotateFinishedCardReviewTx(ctx context.Context, tx *sql.Tx, rv *domain.CardReview) (domain.Request, *domain.CardReviewRepeatMatch, error) {
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", rv.RequestID))
+	if err != nil {
+		return domain.Request{}, nil, err
+	}
+	priorTimeline, err := loadCardVerifiedReviewTimelineTx(ctx, tx, rv.RequestID, rv.CardID, rv.ID)
+	if err != nil {
+		return domain.Request{}, nil, err
+	}
+	return req, domain.AnnotateCardReview(rv, priorTimeline), nil
 }
 
 type reconciledCardReviewRow struct {
@@ -1238,7 +1364,7 @@ func recoverCardReviewsTx(ctx context.Context, tx *sql.Tx, clients *domain.Callb
 		if _, err := tx.ExecContext(ctx, "UPDATE card_reviews SET state='interrupted', claim='', record=? WHERE id=?", string(rec), rv.ID); err != nil {
 			return err
 		}
-		if err := stopCardReviewRoundTx(ctx, tx, clients, &rv, now, fmt.Sprintf("Card %s review round %d (%s) interrupted by daemon restart: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewInterrupted); err != nil {
+		if _, err := stopCardReviewRoundTx(ctx, tx, clients, &rv, now, fmt.Sprintf("Card %s review round %d (%s) interrupted by daemon restart: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewInterrupted); err != nil {
 			return err
 		}
 	}
@@ -1317,7 +1443,7 @@ func reconcileUnservicedCardReviewsTx(ctx context.Context, tx *sql.Tx, clients *
 		if _, err := tx.ExecContext(ctx, "UPDATE card_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), rv.ID); err != nil {
 			return err
 		}
-		if err := stopCardReviewRoundTx(ctx, tx, clients, &rv, now, fmt.Sprintf("Card %s review round %d (%s) stopped on daemon startup: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewError); err != nil {
+		if _, err := stopCardReviewRoundTx(ctx, tx, clients, &rv, now, fmt.Sprintf("Card %s review round %d (%s) stopped on daemon startup: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewError); err != nil {
 			return err
 		}
 	}

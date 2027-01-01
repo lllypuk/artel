@@ -684,3 +684,26 @@ func assertUnknownProtocolFailsClosed(t *testing.T, b *reviewStoreBoard) {
 		t.Fatalf("unknown protocol failed to fail closed in Kanban: A=%+v B=%+v", tuA, tuB)
 	}
 }
+
+// Observable failure: KanbanTasks must batch-load external_completion_recorded
+// and external_completion_revision (without Git calls) both while an open
+// request awaits close-external and after it is closed_external.
+func TestKanbanBatchLoadsExternalCompletionStatus(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	ctx := t.Context()
+	reqID := createKanbanRequest(t, b, "External completion awaiting close")
+	b.mutate(reqID, domain.Coordinator, "", "start", RequestInput{})
+	rev := strings.Repeat("d", 40)
+	if _, err := b.s.RecordExternalCompletion(ctx, reqID, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: rev}); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: b.projectID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := findKanbanTask(t, rep.Tasks, "req:"+reqID)
+	if !got.ExternalCompletionRecorded || got.ExternalCompletionRevision != rev || got.ClosedExternal {
+		t.Fatalf("expected ExternalCompletionRecorded=true with rev=%s on open request, got %+v", rev, got)
+	}
+}

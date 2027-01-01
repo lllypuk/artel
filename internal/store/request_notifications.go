@@ -962,6 +962,51 @@ func resolveACPBlockSourceTx(ctx context.Context, tx *sql.Tx, requestID, partici
 	return "acp:" + participant, "", nil
 }
 
+type latestBlockedCardRevRef struct {
+	cardID, reviewID, state string
+}
+
+func loadLatestBlockedCardReviewsForNotifyTx(ctx context.Context, tx *sql.Tx, requestID string) ([]latestBlockedCardRevRef, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT cr.card_id, cr.id, cr.state
+ FROM card_reviews cr
+ WHERE cr.request_id=?
+   AND cr.round=(SELECT MAX(cr2.round) FROM card_reviews cr2 WHERE cr2.card_id=cr.card_id)
+ ORDER BY cr.card_id ASC`, requestID)
+	if err != nil {
+		return nil, err
+	}
+	var latest []latestBlockedCardRevRef
+	seenRevIDs := make(map[string]bool)
+	for rows.Next() {
+		var item latestBlockedCardRevRef
+		if err := rows.Scan(&item.cardID, &item.reviewID, &item.state); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if domain.ValidRequestBlockReviewState(item.state) {
+			latest = append(latest, item)
+			seenRevIDs[item.reviewID] = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	extra, err := loadActiveRepeatStopReviewRefsTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range extra {
+		if !seenRevIDs[item.reviewID] {
+			latest = append(latest, latestBlockedCardRevRef{cardID: item.cardID, reviewID: item.reviewID, state: string(domain.RequestReviewFailed)})
+			seenRevIDs[item.reviewID] = true
+		}
+	}
+	return latest, nil
+}
+
 func resolveActiveCardReviewBlockCandidatesTx(ctx context.Context, tx *sql.Tx, requestID string) ([]notificationCandidate, map[string]bool, error) {
 	hasTbl, err := hasTable(ctx, tx, "card_reviews")
 	if err != nil || !hasTbl {
@@ -971,32 +1016,8 @@ func resolveActiveCardReviewBlockCandidatesTx(ctx context.Context, tx *sql.Tx, r
 	if err != nil || !hasEv {
 		return nil, nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT cr.card_id, cr.id, cr.state
- FROM card_reviews cr
- WHERE cr.request_id=?
-   AND cr.round=(SELECT MAX(cr2.round) FROM card_reviews cr2 WHERE cr2.card_id=cr.card_id)
- ORDER BY cr.card_id ASC`, requestID)
+	latest, err := loadLatestBlockedCardReviewsForNotifyTx(ctx, tx, requestID)
 	if err != nil {
-		return nil, nil, err
-	}
-	type latestCardRev struct {
-		cardID, reviewID, state string
-	}
-	var latest []latestCardRev
-	for rows.Next() {
-		var item latestCardRev
-		if err := rows.Scan(&item.cardID, &item.reviewID, &item.state); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		if domain.ValidRequestBlockReviewState(item.state) {
-			latest = append(latest, item)
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return nil, nil, err
-	}
-	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
 	var cands []notificationCandidate
