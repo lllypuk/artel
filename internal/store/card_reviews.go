@@ -965,6 +965,8 @@ func stopStalePendingCardReviewTx(ctx context.Context, tx *sql.Tx, clients *doma
 		rv.StopReason = rewriteStopReasonForRoundLimit(rv.StopReason, effectiveMax, fmt.Sprintf("review round limit (%d) reached", effectiveMax))
 	}
 	rv.FinishedAt = now
+	tel := unavailableReviewTelemetry(now)
+	rv.Telemetry = &tel
 	rec, err := json.Marshal(rv)
 	if err != nil {
 		return err
@@ -1246,6 +1248,8 @@ func (s *Store) FinishCardReview(ctx context.Context, claimed *ClaimedReview, fi
 	rv.StopReason = finish.StopReason
 	rv.MaxRounds = effectiveMax
 	rv.FinishedAt = now
+	tel := normalizeReviewTelemetryForStore(rv.ToRequestReview(), finish.Telemetry, now)
+	rv.Telemetry = &tel
 
 	req, repeatMatch, err := annotateFinishedCardReviewTx(ctx, tx, &rv)
 	if err != nil {
@@ -1440,6 +1444,8 @@ func reconcileUnservicedCardReviewsTx(ctx context.Context, tx *sql.Tx, clients *
 			rv.StopReason = rewriteStopReasonForRoundLimit(rv.StopReason, maxRounds, fmt.Sprintf("review round limit (%d) reached", maxRounds))
 		}
 		rv.Diagnostic = &diag
+		tel := unavailableReviewTelemetry(now)
+		rv.Telemetry = &tel
 		rec, err := json.Marshal(rv)
 		if err != nil {
 			return err

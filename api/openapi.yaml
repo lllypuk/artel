@@ -4077,6 +4077,7 @@ components:
         findings_truncated: {type: boolean}
         contract_boundary: {$ref: '#/components/schemas/ReviewContractBoundary'}
         diagnostic: {$ref: '#/components/schemas/WorkRequestReviewDiagnostic'}
+        telemetry: {$ref: '#/components/schemas/RequestReviewTelemetry'}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
         started_at: {type: string, format: date-time}
@@ -5890,10 +5891,12 @@ components:
     WaitMetric:
       type: object
       additionalProperties: false
-      required: [owner_decision_wait_ms, blocked_ms, combined_human_wait_ms, overlap_ms, unknown_block_intervals]
+      required: [owner_decision_wait_ms, blocked_ms, event_blocked_ms, total_blocked_ms, combined_human_wait_ms, overlap_ms, unknown_block_intervals]
       properties:
         owner_decision_wait_ms: {type: integer, format: int64, minimum: 0}
         blocked_ms: {type: integer, format: int64, minimum: 0}
+        event_blocked_ms: {type: integer, format: int64, minimum: 0}
+        total_blocked_ms: {type: integer, format: int64, minimum: 0}
         combined_human_wait_ms: {type: integer, format: int64, minimum: 0}
         overlap_ms: {type: integer, format: int64, minimum: 0}
         unknown_block_intervals: {type: integer, minimum: 0}
@@ -6325,6 +6328,8 @@ components:
       required: [review_id, round, cycle, revmux_task, revmux_run, base_revision, head_revision, retry_of, profile, state, exit_code, gate_passed, gating_count, degraded, sources, created_at, started_at, finished_at, queue_wait_ms, daemon_duration_ms, revmux]
       properties:
         review_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
         round: {type: integer, minimum: 1}
         cycle: {type: integer, minimum: 1}
         revmux_task: {type: string, minLength: 1}
@@ -6387,6 +6392,9 @@ components:
         window: {$ref: '#/components/schemas/MetricsWindow'}
         round: {type: integer, minimum: 1, nullable: true}
         review_id: {$ref: '#/components/schemas/NullableUUID'}
+        review_ids:
+          type: array
+          items: {$ref: '#/components/schemas/UUID'}
         after_round: {type: integer, minimum: 1, nullable: true}
         after_review_id: {$ref: '#/components/schemas/NullableUUID'}
         before_round: {type: integer, minimum: 1, nullable: true}
@@ -7647,6 +7655,7 @@ components:
         findings_truncated: {type: boolean}
         contract_boundary: {$ref: '#/components/schemas/ReviewContractBoundary'}
         diagnostic: {$ref: '#/components/schemas/WorkRequestReviewDiagnostic'}
+        telemetry: {$ref: '#/components/schemas/RequestReviewTelemetry'}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
         started_at: {type: string, format: date-time}

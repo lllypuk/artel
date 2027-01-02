@@ -107,6 +107,7 @@ type CardReview struct {
 	ContractBoundary  *ReviewContractBoundary     `json:"contract_boundary,omitempty"`
 	Diagnostic        *RequestReviewDiagnostic    `json:"diagnostic,omitempty"`
 	StopReason        string                      `json:"stop_reason,omitempty"`
+	Telemetry         *RequestReviewTelemetry     `json:"telemetry,omitempty"`
 	CreatedAt         string                      `json:"created_at"`
 	StartedAt         string                      `json:"started_at,omitempty"`
 	FinishedAt        string                      `json:"finished_at,omitempty"`

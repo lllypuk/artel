@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -43,6 +45,8 @@ type RequestReviewSourcesSummary struct {
 // telemetry for a single review round.
 type RequestReviewRoundMetrics struct {
 	ReviewID         string                        `json:"review_id"`
+	CardID           string                        `json:"card_id,omitempty"`
+	ResultVersion    int64                         `json:"result_version,omitempty"`
 	Round            int                           `json:"round"`
 	Cycle            int                           `json:"cycle"`
 	RevmuxTask       string                        `json:"revmux_task"`
@@ -107,6 +111,7 @@ type RequestReviewACPInterval struct {
 	Window         MetricsWindow                `json:"window"`
 	Round          *int                         `json:"round"`
 	ReviewID       *string                      `json:"review_id"`
+	ReviewIDs      []string                     `json:"review_ids,omitempty"`
 	AfterRound     *int                         `json:"after_round"`
 	AfterReviewID  *string                      `json:"after_review_id"`
 	BeforeRound    *int                         `json:"before_round"`
@@ -181,11 +186,13 @@ func (c revmuxCounterAcc) result(totalRounds int) RevmuxCounter {
 }
 
 type parsedReviewRound struct {
-	rv         domain.RequestReview
-	tel        domain.RequestReviewTelemetry
-	createdAt  time.Time
-	startedAt  *time.Time
-	finishedAt *time.Time
+	rv            domain.RequestReview
+	cardID        string
+	resultVersion int64
+	tel           domain.RequestReviewTelemetry
+	createdAt     time.Time
+	startedAt     *time.Time
+	finishedAt    *time.Time
 }
 
 func loadRequestForReviewMetricsTx(ctx context.Context, tx *sql.Tx, requestID string) (domain.Request, bool, error) {
@@ -230,6 +237,98 @@ func loadRequestReviewsForMetricsTx(ctx context.Context, tx *sql.Tx, requestID s
 		out = append(out, rv)
 	}
 	return out, rows.Err()
+}
+
+func loadCardReviewsForMetricsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]parsedReviewRound, error) {
+	exists, err := hasTable(ctx, tx, "card_reviews")
+	if err != nil || !exists {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT record FROM card_reviews WHERE request_id=? ORDER BY rowid ASC", requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []parsedReviewRound
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var cr domain.CardReview
+		if err := json.Unmarshal(raw, &cr); err != nil {
+			return nil, err
+		}
+		pr, err := parseCardReviewForStats(cr)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pr)
+	}
+	return out, rows.Err()
+}
+
+func parseCardReviewForStats(cr domain.CardReview) (parsedReviewRound, error) {
+	createdAt, err := parseRequiredRFC3339(cr.CreatedAt)
+	if err != nil {
+		return parsedReviewRound{}, err
+	}
+	var startedAt, finishedAt *time.Time
+	if cr.StartedAt != "" {
+		ts, err := parseRequiredRFC3339(cr.StartedAt)
+		if err != nil {
+			return parsedReviewRound{}, err
+		}
+		startedAt = &ts
+	}
+	if cr.FinishedAt != "" {
+		ts, err := parseRequiredRFC3339(cr.FinishedAt)
+		if err != nil {
+			return parsedReviewRound{}, err
+		}
+		finishedAt = &ts
+	}
+	tel := domain.RequestReviewTelemetry{
+		Status: domain.RequestReviewTelemetryUnknown,
+		Source: domain.RequestReviewTelemetrySourceNone,
+	}
+	if cr.Telemetry != nil && cr.State != domain.RequestReviewPending && cr.State != domain.RequestReviewRunning && cr.State != domain.RequestReviewInterrupted {
+		tel = *cr.Telemetry
+		if !domain.ValidRequestReviewTelemetryStatus(tel.Status) {
+			tel.Status = domain.RequestReviewTelemetryUnknown
+		}
+		if !domain.ValidRequestReviewTelemetrySource(tel.Source) {
+			tel.Source = domain.RequestReviewTelemetrySourceNone
+		}
+	}
+	return parsedReviewRound{
+		rv:            cr.ToRequestReview(),
+		cardID:        cr.CardID,
+		resultVersion: cr.ResultVersion,
+		tel:           tel,
+		createdAt:     createdAt,
+		startedAt:     startedAt,
+		finishedAt:    finishedAt,
+	}, nil
+}
+
+func compareParsedReviewRounds(a, b parsedReviewRound) int {
+	if a.createdAt.Before(b.createdAt) {
+		return -1
+	}
+	if a.createdAt.After(b.createdAt) {
+		return 1
+	}
+	if c := strings.Compare(a.cardID, b.cardID); c != 0 {
+		return c
+	}
+	if a.rv.Round != b.rv.Round {
+		if a.rv.Round < b.rv.Round {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.rv.ID, b.rv.ID)
 }
 
 func pairReviewsWithMetrics(reviews []domain.RequestReview, records []domain.RequestReviewMetricsRecord) ([]parsedReviewRound, error) {
@@ -379,6 +478,8 @@ func buildReviewRoundsAndSummary(parsed []parsedReviewRound, asOf time.Time) ([]
 		}
 		rounds = append(rounds, RequestReviewRoundMetrics{
 			ReviewID:         rv.ID,
+			CardID:           pr.cardID,
+			ResultVersion:    pr.resultVersion,
 			Round:            rv.Round,
 			Cycle:            rv.Cycle,
 			RevmuxTask:       rv.RevmuxTask,
@@ -425,6 +526,7 @@ func buildReviewRoundsAndSummary(parsed []parsedReviewRound, asOf time.Time) ([]
 type reviewIntervalRefs struct {
 	round          *int
 	reviewID       *string
+	reviewIDs      []string
 	afterRound     *int
 	afterReviewID  *string
 	beforeRound    *int
@@ -438,6 +540,7 @@ func buildOneACPInterval(kind RequestReviewACPIntervalKind, from, to *time.Time,
 		Window:         iw.wire(),
 		Round:          refs.round,
 		ReviewID:       refs.reviewID,
+		ReviewIDs:      refs.reviewIDs,
 		AfterRound:     refs.afterRound,
 		AfterReviewID:  refs.afterReviewID,
 		BeforeRound:    refs.beforeRound,
@@ -456,96 +559,220 @@ func reviewStrPtr(v string) *string {
 	return &v
 }
 
+type mergedReviewSpan struct {
+	hasExecution bool
+	start        time.Time
+	end          *time.Time // nil means open running interval through asOf
+	reviewIDs    []string
+	singleRound  *int
+	singleID     *string
+}
+
+type rawReviewSpan struct {
+	start time.Time
+	end   *time.Time
+	round int
+	id    string
+}
+
+func mergeExecutionReviewSpans(rawExec []rawReviewSpan) []mergedReviewSpan {
+	slices.SortStableFunc(rawExec, func(a, b rawReviewSpan) int {
+		if c := a.start.Compare(b.start); c != 0 {
+			return c
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	merged := make([]mergedReviewSpan, 0, len(rawExec))
+	for _, rs := range rawExec {
+		if len(merged) > 0 {
+			last := &merged[len(merged)-1]
+			if last.end == nil || !rs.start.After(*last.end) {
+				last.reviewIDs = append(last.reviewIDs, rs.id)
+				last.singleRound = nil
+				last.singleID = nil
+				if rs.end == nil {
+					last.end = nil
+				} else if last.end != nil && rs.end.After(*last.end) {
+					e := *rs.end
+					last.end = &e
+				}
+				continue
+			}
+		}
+		rCopy, idCopy := rs.round, rs.id
+		merged = append(merged, mergedReviewSpan{
+			hasExecution: true,
+			start:        rs.start,
+			end:          rs.end,
+			reviewIDs:    []string{rs.id},
+			singleRound:  &rCopy,
+			singleID:     &idCopy,
+		})
+	}
+	return merged
+}
+
+func timeInsideAnyExecutionSpan(t time.Time, execSpans []mergedReviewSpan) bool {
+	for _, es := range execSpans {
+		if !t.Before(es.start) && (es.end == nil || !t.After(*es.end)) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectReviewExecutionSpans(parsed []parsedReviewRound) (spans []mergedReviewSpan, pending []parsedReviewRound) {
+	var rawExec, rawPreflight []rawReviewSpan
+	for _, pr := range parsed {
+		switch {
+		case pr.startedAt != nil:
+			var endPtr *time.Time
+			if pr.finishedAt != nil {
+				e := *pr.finishedAt
+				if e.Before(*pr.startedAt) {
+					e = *pr.startedAt
+				}
+				endPtr = &e
+			}
+			rawExec = append(rawExec, rawReviewSpan{start: *pr.startedAt, end: endPtr, round: pr.rv.Round, id: pr.rv.ID})
+		case pr.finishedAt != nil:
+			e := *pr.finishedAt
+			rawPreflight = append(rawPreflight, rawReviewSpan{start: e, end: &e, round: pr.rv.Round, id: pr.rv.ID})
+		default:
+			pending = append(pending, pr)
+		}
+	}
+	execSpans := mergeExecutionReviewSpans(rawExec)
+	spans = append(spans, execSpans...)
+	slices.SortStableFunc(rawPreflight, func(a, b rawReviewSpan) int {
+		if c := a.start.Compare(b.start); c != 0 {
+			return c
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	for _, pf := range rawPreflight {
+		if timeInsideAnyExecutionSpan(pf.start, execSpans) {
+			continue
+		}
+		if len(spans) > 0 && !spans[len(spans)-1].hasExecution && spans[len(spans)-1].start.Equal(pf.start) {
+			last := &spans[len(spans)-1]
+			last.reviewIDs = append(last.reviewIDs, pf.id)
+			last.singleRound = nil
+			last.singleID = nil
+			continue
+		}
+		rCopy, idCopy := pf.round, pf.id
+		spans = append(spans, mergedReviewSpan{
+			hasExecution: false,
+			start:        pf.start,
+			end:          pf.end,
+			reviewIDs:    []string{pf.id},
+			singleRound:  &rCopy,
+			singleID:     &idCopy,
+		})
+	}
+	slices.SortStableFunc(spans, func(a, b mergedReviewSpan) int {
+		return a.start.Compare(b.start)
+	})
+	return spans, pending
+}
+
+func leadingIntervalRefs(prev *mergedReviewSpan, next *mergedReviewSpan) reviewIntervalRefs {
+	var refs reviewIntervalRefs
+	if prev != nil && prev.singleRound != nil && prev.singleID != nil {
+		refs.afterRound = reviewIntPtr(*prev.singleRound)
+		refs.afterReviewID = reviewStrPtr(*prev.singleID)
+	}
+	if next != nil && next.singleRound != nil && next.singleID != nil {
+		refs.beforeRound = reviewIntPtr(*next.singleRound)
+		refs.beforeReviewID = reviewStrPtr(*next.singleID)
+	}
+	return refs
+}
+
 func buildReviewACPIntervals(parsed []parsedReviewRound, turns []loadedTurn, asOf time.Time) []RequestReviewACPInterval {
 	if len(parsed) == 0 {
 		return []RequestReviewACPInterval{
 			buildOneACPInterval(ReviewIntervalBeforeFirstReview, nil, nil, reviewIntervalRefs{}, turns, asOf),
 		}
 	}
-	intervals := make([]RequestReviewACPInterval, 0, len(parsed)*2+1)
+	spans, pending := collectReviewExecutionSpans(parsed)
+	if len(spans) == 0 {
+		var refs reviewIntervalRefs
+		if len(pending) == 1 {
+			refs.beforeRound = reviewIntPtr(pending[0].rv.Round)
+			refs.beforeReviewID = reviewStrPtr(pending[0].rv.ID)
+		}
+		return []RequestReviewACPInterval{
+			buildOneACPInterval(ReviewIntervalBeforeFirstReview, nil, nil, refs, turns, asOf),
+		}
+	}
+
+	intervals := make([]RequestReviewACPInterval, 0, len(spans)*2+1)
 	var cursor *time.Time
-	var prevRound *int
-	var prevReviewID *string
+	var prevSpan *mergedReviewSpan
 	emittedOpen := false
 
-	appendLeading := func(to *time.Time, nextRound int, nextID string) {
-		if prevRound == nil {
-			intervals = append(intervals, buildOneACPInterval(
-				ReviewIntervalBeforeFirstReview, nil, to,
-				reviewIntervalRefs{beforeRound: reviewIntPtr(nextRound), beforeReviewID: reviewStrPtr(nextID)},
-				turns, asOf,
-			))
-			return
+	for i := range spans {
+		sp := spans[i]
+		segStart := sp.start
+		if cursor != nil && segStart.Before(*cursor) {
+			segStart = *cursor
+		}
+		kind := ReviewIntervalBetweenReviews
+		if prevSpan == nil {
+			kind = ReviewIntervalBeforeFirstReview
 		}
 		intervals = append(intervals, buildOneACPInterval(
-			ReviewIntervalBetweenReviews, cursor, to,
-			reviewIntervalRefs{
-				afterRound:     reviewIntPtr(*prevRound),
-				afterReviewID:  reviewStrPtr(*prevReviewID),
-				beforeRound:    reviewIntPtr(nextRound),
-				beforeReviewID: reviewStrPtr(nextID),
-			},
-			turns, asOf,
+			kind, cursor, &segStart, leadingIntervalRefs(prevSpan, &sp), turns, asOf,
 		))
-	}
-
-	for _, pr := range parsed {
-		rNum := pr.rv.Round
-		rID := pr.rv.ID
-		switch {
-		case pr.startedAt != nil:
-			segStart := *pr.startedAt
-			if cursor != nil && segStart.Before(*cursor) {
-				segStart = *cursor
-			}
-			appendLeading(&segStart, rNum, rID)
-			if pr.finishedAt == nil {
-				intervals = append(intervals, buildOneACPInterval(
-					ReviewIntervalDuringReview, &segStart, nil,
-					reviewIntervalRefs{round: reviewIntPtr(rNum), reviewID: reviewStrPtr(rID)},
-					turns, asOf,
-				))
-				emittedOpen = true
-			} else {
-				segEnd := *pr.finishedAt
-				if segEnd.Before(segStart) {
-					segEnd = segStart
-				}
-				intervals = append(intervals, buildOneACPInterval(
-					ReviewIntervalDuringReview, &segStart, &segEnd,
-					reviewIntervalRefs{round: reviewIntPtr(rNum), reviewID: reviewStrPtr(rID)},
-					turns, asOf,
-				))
-				endCopy := segEnd
-				cursor = &endCopy
-				prevRound = reviewIntPtr(rNum)
-				prevReviewID = reviewStrPtr(rID)
-			}
-		case pr.finishedAt != nil:
-			splitAt := *pr.finishedAt
-			if cursor != nil && splitAt.Before(*cursor) {
-				splitAt = *cursor
-			}
-			appendLeading(&splitAt, rNum, rID)
-			endCopy := splitAt
+		if !sp.hasExecution {
+			endCopy := segStart
 			cursor = &endCopy
-			prevRound = reviewIntPtr(rNum)
-			prevReviewID = reviewStrPtr(rID)
-		default:
-			appendLeading(nil, rNum, rID)
-			emittedOpen = true
+			prevCopy := sp
+			prevSpan = &prevCopy
+			continue
 		}
-		if emittedOpen {
+		duringRefs := reviewIntervalRefs{reviewIDs: slices.Clone(sp.reviewIDs)}
+		if len(sp.reviewIDs) == 1 && sp.singleRound != nil && sp.singleID != nil {
+			duringRefs.round = reviewIntPtr(*sp.singleRound)
+			duringRefs.reviewID = reviewStrPtr(*sp.singleID)
+		}
+		if sp.end == nil {
+			intervals = append(intervals, buildOneACPInterval(
+				ReviewIntervalDuringReview, &segStart, nil, duringRefs, turns, asOf,
+			))
+			emittedOpen = true
 			break
 		}
+		segEnd := *sp.end
+		if segEnd.Before(segStart) {
+			segEnd = segStart
+		}
+		intervals = append(intervals, buildOneACPInterval(
+			ReviewIntervalDuringReview, &segStart, &segEnd, duringRefs, turns, asOf,
+		))
+		endCopy := segEnd
+		cursor = &endCopy
+		prevCopy := sp
+		prevSpan = &prevCopy
 	}
 
-	if !emittedOpen && prevRound != nil {
-		intervals = append(intervals, buildOneACPInterval(
-			ReviewIntervalAfterLastReview, cursor, nil,
-			reviewIntervalRefs{afterRound: reviewIntPtr(*prevRound), afterReviewID: reviewStrPtr(*prevReviewID)},
-			turns, asOf,
-		))
+	if !emittedOpen && prevSpan != nil {
+		var trailingRefs reviewIntervalRefs
+		if prevSpan.singleRound != nil && prevSpan.singleID != nil {
+			trailingRefs.afterRound = reviewIntPtr(*prevSpan.singleRound)
+			trailingRefs.afterReviewID = reviewStrPtr(*prevSpan.singleID)
+		}
+		kind := ReviewIntervalAfterLastReview
+		if len(pending) > 0 {
+			kind = ReviewIntervalBetweenReviews
+			if len(pending) == 1 {
+				trailingRefs.beforeRound = reviewIntPtr(pending[0].rv.Round)
+				trailingRefs.beforeReviewID = reviewStrPtr(pending[0].rv.ID)
+			}
+		}
+		intervals = append(intervals, buildOneACPInterval(kind, cursor, nil, trailingRefs, turns, asOf))
 	}
 	return intervals
 }
@@ -575,6 +802,10 @@ func (s *Store) RequestReviewsMetrics(ctx context.Context, q RequestReviewsMetri
 	if err != nil {
 		return RequestReviewsMetricsReport{}, err
 	}
+	cardParsed, err := loadCardReviewsForMetricsTx(ctx, tx, q.RequestID)
+	if err != nil {
+		return RequestReviewsMetricsReport{}, err
+	}
 	turns, err := loadTurnsForScope(ctx, tx, "", q.RequestID)
 	if err != nil {
 		return RequestReviewsMetricsReport{}, err
@@ -583,6 +814,8 @@ func (s *Store) RequestReviewsMetrics(ctx context.Context, q RequestReviewsMetri
 	if err != nil {
 		return RequestReviewsMetricsReport{}, err
 	}
+	parsed = append(parsed, cardParsed...)
+	slices.SortStableFunc(parsed, compareParsedReviewRounds)
 
 	// Resolve default as_of after tx acquires SQLite and pins its read snapshot.
 	w := resolveWindow(MetricsPeriod{AsOf: q.AsOf})

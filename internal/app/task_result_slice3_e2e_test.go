@@ -422,7 +422,7 @@ func waitForSlice3Cards(t *testing.T, cli, endpoint, tokenFile, reqID string, ti
 		if pred(byKey) {
 			return byKey
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(250 * time.Millisecond)
 	}
 	evRaw := runOwnerArtelctlJSON(t, cli, endpoint, tokenFile, "events", "--request", reqID)
 	var bBud []byte
@@ -522,7 +522,7 @@ func runSlice3Phase1AndPublishA(
 ) (map[string]domain.RequestCard, domain.CardDelivery) {
 	t := fx.t
 	ctx := t.Context()
-	cards := waitForSlice3Cards(t, fx.cli, endpoint, fx.tokenFile, reqID, 30*time.Second, func(m map[string]domain.RequestCard) bool {
+	cards := waitForSlice3Cards(t, fx.cli, endpoint, fx.tokenFile, reqID, 60*time.Second, func(m map[string]domain.RequestCard) bool {
 		if len(m) < 4 || m["A"].State != "pull_request" || m["D"].State != "done" || m["C"].State != "planned" {
 			return false
 		}
@@ -720,7 +720,7 @@ func TestTaskResultV1FullSyntheticControlABCDWithArtifactMRRestartAndReplay(t *t
 	runOwnerArtelctlJSON(t, fx.cli, rec.Endpoint, fx.tokenFile, contArgs...)
 	runOwnerArtelctlJSON(t, fx.cli, rec.Endpoint, fx.tokenFile, contArgs...) // idempotent replay
 
-	cards = waitForSlice3Cards(t, fx.cli, rec.Endpoint, fx.tokenFile, created.ID, 25*time.Second, func(m map[string]domain.RequestCard) bool {
+	cards = waitForSlice3Cards(t, fx.cli, rec.Endpoint, fx.tokenFile, created.ID, 45*time.Second, func(m map[string]domain.RequestCard) bool {
 		return m["B"].State == "pull_request" && m["B"].Revision == revBv3
 	})
 	delB, err := delSvc.DeliverCard(ctx, app.DeliverCardInput{

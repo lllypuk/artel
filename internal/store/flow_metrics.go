@@ -79,31 +79,35 @@ type loadedPlanEvent struct {
 }
 
 type flowProjectDataset struct {
-	project     loadedProject
-	timezone    string
-	loc         *time.Location
-	units       []loadedFlowUnit
-	unitByID    map[string]loadedFlowUnit
-	attempts    map[string][]loadedFlowAttempt // keyed by unitID
-	attemptByRQ map[string]loadedFlowAttempt   // keyed by requestID
-	checksByReq map[string][]loadedFlowCheck   // keyed by requestID
-	planEvents  map[string][]loadedPlanEvent   // keyed by requestID
-	metrics     metricsDataset
-	fingerprint string
+	project              loadedProject
+	timezone             string
+	loc                  *time.Location
+	units                []loadedFlowUnit
+	unitByID             map[string]loadedFlowUnit
+	attempts             map[string][]loadedFlowAttempt             // keyed by unitID
+	attemptByRQ          map[string]loadedFlowAttempt               // keyed by requestID
+	checksByReq          map[string][]loadedFlowCheck               // keyed by requestID
+	planEvents           map[string][]loadedPlanEvent               // keyed by requestID
+	reviewPauses         map[string][]loadedFlowReviewPause         // keyed by requestID
+	repeatStops          map[string][]loadedFlowRepeatStop          // keyed by requestID
+	candidateReadyEvents map[string][]loadedFlowCandidateReadyEvent // keyed by requestID
+	metrics              metricsDataset
+	fingerprint          string
 }
 
 type waitIntervalBundle struct {
-	decisions    []timeInterval
-	blocks       []timeInterval
-	reviewQueue  []timeInterval
-	reviewRun    []timeInterval
-	extChecks    []timeInterval
-	deliveryWait []timeInterval
-	activeACP    []timeInterval
-	human        []timeInterval
-	initiator    []timeInterval
-	unknownResp  []timeInterval
-	unknownCount int
+	decisions      []timeInterval
+	blocks         []timeInterval
+	reviewQueue    []timeInterval
+	reviewRun      []timeInterval
+	internalChecks []timeInterval
+	extChecks      []timeInterval
+	deliveryWait   []timeInterval
+	activeACP      []timeInterval
+	human          []timeInterval
+	initiator      []timeInterval
+	unknownResp    []timeInterval
+	unknownCount   int
 }
 
 func (b *waitIntervalBundle) append(other waitIntervalBundle) {
@@ -111,6 +115,7 @@ func (b *waitIntervalBundle) append(other waitIntervalBundle) {
 	b.blocks = append(b.blocks, other.blocks...)
 	b.reviewQueue = append(b.reviewQueue, other.reviewQueue...)
 	b.reviewRun = append(b.reviewRun, other.reviewRun...)
+	b.internalChecks = append(b.internalChecks, other.internalChecks...)
 	b.extChecks = append(b.extChecks, other.extChecks...)
 	b.deliveryWait = append(b.deliveryWait, other.deliveryWait...)
 	b.activeACP = append(b.activeACP, other.activeACP...)
@@ -121,15 +126,17 @@ func (b *waitIntervalBundle) append(other waitIntervalBundle) {
 }
 
 func (b waitIntervalBundle) breakdown() FlowWaitsBreakdown {
-	checksAll := make([]timeInterval, 0, len(b.reviewQueue)+len(b.reviewRun)+len(b.extChecks))
+	checksAll := make([]timeInterval, 0, len(b.reviewQueue)+len(b.reviewRun)+len(b.internalChecks)+len(b.extChecks))
 	checksAll = append(checksAll, b.reviewQueue...)
 	checksAll = append(checksAll, b.reviewRun...)
+	checksAll = append(checksAll, b.internalChecks...)
 	checksAll = append(checksAll, b.extChecks...)
 
 	decMS := unionDurationMS(b.decisions)
 	blockMS := unionDurationMS(b.blocks)
 	revQMS := unionDurationMS(b.reviewQueue)
 	revRunMS := unionDurationMS(b.reviewRun)
+	accChkMS := unionDurationMS(b.internalChecks)
 	extChkMS := unionDurationMS(b.extChecks)
 	chkMS := unionDurationMS(checksAll)
 	delivMS := unionDurationMS(b.deliveryWait)
@@ -155,6 +162,7 @@ func (b waitIntervalBundle) breakdown() FlowWaitsBreakdown {
 		BlockWaitMS:                blockMS,
 		ReviewQueueWaitMS:          revQMS,
 		ReviewRunWaitMS:            revRunMS,
+		AcceptanceChecksWaitMS:     accChkMS,
 		ExternalChecksWaitMS:       extChkMS,
 		CheckWaitMS:                chkMS,
 		DeliveryWaitMS:             delivMS,
@@ -499,18 +507,33 @@ func loadFlowProjectDatasetTx(ctx context.Context, tx *sql.Tx, projectID string)
 	if err != nil {
 		return flowProjectDataset{}, err
 	}
+	reviewPauses, err := loadFlowReviewPausesTx(ctx, tx, projectID)
+	if err != nil {
+		return flowProjectDataset{}, err
+	}
+	repeatStops, err := loadFlowRepeatStopsTx(ctx, tx, projectID)
+	if err != nil {
+		return flowProjectDataset{}, err
+	}
+	candidateReadyEvents, err := loadFlowCandidateReadyEventsTx(ctx, tx, projectID)
+	if err != nil {
+		return flowProjectDataset{}, err
+	}
 
 	ds := flowProjectDataset{
-		project:     proj,
-		timezone:    tz,
-		loc:         loc,
-		units:       units,
-		unitByID:    unitByID,
-		attempts:    attempts,
-		attemptByRQ: attemptByRQ,
-		checksByReq: checksByReq,
-		planEvents:  planEvents,
-		metrics:     mds,
+		project:              proj,
+		timezone:             tz,
+		loc:                  loc,
+		units:                units,
+		unitByID:             unitByID,
+		attempts:             attempts,
+		attemptByRQ:          attemptByRQ,
+		checksByReq:          checksByReq,
+		planEvents:           planEvents,
+		reviewPauses:         reviewPauses,
+		repeatStops:          repeatStops,
+		candidateReadyEvents: candidateReadyEvents,
+		metrics:              mds,
 	}
 	ds.fingerprint = computeFlowFingerprint(ds)
 	return ds, nil
@@ -765,13 +788,22 @@ func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProject
 		writeLine("c", chk.ID, string(chk.Kind), strconv.Itoa(chk.Attempt), chk.StartedAt, formatFlowOptTime(chk.FinishedAtTime), string(chk.Outcome))
 	}
 	for _, rv := range ds.metrics.reviews[r.ID] {
-		writeLine("rv", rv.ID, string(rv.State), rv.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(rv.StartedAt), formatFlowOptTime(rv.FinishedAt), string(rv.TelemetryStatus))
+		writeLine("rv", rv.ID, rv.CardID, strconv.FormatInt(rv.ResultVersion, 10), string(rv.State), rv.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(rv.StartedAt), formatFlowOptTime(rv.FinishedAt), string(rv.TelemetryStatus))
 	}
 	for _, d := range ds.metrics.decisions[r.ID] {
 		writeLine("d", d.ID, d.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(d.AnsweredAt), string(d.ResponderKind))
 	}
 	for _, ev := range ds.planEvents[r.ID] {
 		writeLine("plan_ev", ev.Kind, ev.At.Format(time.RFC3339Nano), strconv.FormatBool(ev.Active))
+	}
+	for _, p := range ds.reviewPauses[r.ID] {
+		writeLine("rp", p.PauseID, p.CardID, p.ReviewID, p.Mode, p.PausedAt.Format(time.RFC3339Nano), p.UpdatedAt.Format(time.RFC3339Nano))
+	}
+	for _, st := range ds.repeatStops[r.ID] {
+		writeLine("rs", st.StopID, st.CardID, st.ReviewID, strconv.FormatInt(st.ResultVersion, 10), st.HeadRevision, st.State, st.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(st.ClearedAt))
+	}
+	for _, ev := range ds.candidateReadyEvents[r.ID] {
+		writeLine("rcr", strconv.FormatInt(ev.Seq, 10), ev.EventID, ev.CardID, strconv.FormatInt(ev.ResultVersion, 10), ev.ReviewID, ev.Revision, ev.OccurredAt.Format(time.RFC3339Nano))
 	}
 	for _, m := range ds.metrics.messages[r.ID] {
 		writeLine("m", m.ID, m.Author, m.Recipient, m.CreatedAt.Format(time.RFC3339Nano), strconv.FormatBool(m.ReleasedBlock), string(m.ResponderKind))
@@ -786,7 +818,7 @@ func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProject
 		writeLine("ec", ec.RequestID, ec.Revision, string(ec.AssistanceSource), ec.RecordedAt.Format(time.RFC3339Nano))
 	}
 	for _, ar := range ds.metrics.acceptanceRuns[r.ID] {
-		writeLine("ar", ar.ID, string(ar.State), ar.RequestedBy, ar.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(ar.FinishedAt))
+		writeLine("ar", ar.ID, ar.CardID, strconv.FormatInt(ar.ResultVersion, 10), strconv.Itoa(ar.Attempt), string(ar.State), ar.RequestedBy, ar.SupersededBy, ar.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(ar.StartedAt), formatFlowOptTime(ar.FinishedAt))
 	}
 	for _, aw := range ds.metrics.acceptanceWaivers[r.ID] {
 		writeLine("aw", aw.ID, aw.CheckID, aw.Revision, aw.CreatedAt.Format(time.RFC3339Nano))
@@ -1160,6 +1192,7 @@ func computeAttemptWaits(ds flowProjectDataset, req loadedRequest, obsStart, obs
 	collectAttemptDecisionWaits(ds.metrics.decisions[req.ID], obsStart, obsEnd, execEnd, w, &b, mark)
 	unblockCount := collectAttemptBlockWaits(ds, req, obsStart, obsEnd, execEnd, w, &b, mark)
 	collectAttemptReviewWaits(ds.metrics.reviews[req.ID], obsStart, obsEnd, w, &b, mark)
+	collectAttemptAcceptanceRunWaits(ds.metrics.acceptanceRuns[req.ID], obsStart, obsEnd, w, &b, mark)
 	collectAttemptExternalCheckWaits(ds.checksByReq[req.ID], obsStart, obsEnd, w, &b, mark)
 	if closedAt := attemptClosedAt(req, w); closedAt != nil && obsEnd.After(*closedAt) {
 		if iv, ok := clipToObsAndWindow(*closedAt, obsEnd, obsStart, obsEnd, w); ok {
@@ -1568,7 +1601,7 @@ func buildFlowUnitListItem(
 	}
 
 	cardStages := activeCardStagesForRequest(ds, curReqID, timelines, w)
-	waitReasons, reqAction := liveWaitReasonsForUnit(ds, state, curReqID, w)
+	waitReasons, reqAction, reviewCandidates := liveWaitReasonsForUnit(ds, state, curReqID, w)
 
 	return FlowUnitListItem{
 		UnitID:                  u.ID,
@@ -1593,6 +1626,7 @@ func buildFlowUnitListItem(
 		ActiveCardStages:        cardStages,
 		WaitReasons:             waitReasons,
 		RequiredAction:          reqAction,
+		ReviewCandidates:        reviewCandidates,
 		LastActivityAt:          formatOptTimePtr(lastActivity),
 		ExternalAssisted:        externalAssisted,
 		LateExternalDeclared:    lateExternalDeclared,
@@ -1663,11 +1697,39 @@ func planApprovalWaitReasonAndAction(planStatus string) (string, string) {
 	}
 }
 
-func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolvedWindow) ([]string, string) {
-	if state == FlowUnitStateDelivered || state == FlowUnitStateCancelled {
-		return []string{}, ""
+func appendLiveReviewWaitReasons(reasons []string, action string, revState liveReviewWaitState) ([]string, string) {
+	if revState.hasRepeatStop {
+		reasons = append(reasons, "review_repeat_stop")
+		if action == "" || action == "unblock_or_recover" {
+			action = "review_repeat_clear"
+		}
 	}
-	reasons := make([]string, 0, 5)
+	if revState.hasPaused {
+		reasons = append(reasons, "review_paused")
+		if action == "" {
+			action = "review_continue_or_resume"
+		}
+	}
+	if revState.hasLocalRework {
+		reasons = append(reasons, "review_local_rework")
+	}
+	if revState.hasCandidateReady {
+		reasons = append(reasons, "review_candidate_ready")
+		if action == "" {
+			action = "review_continue_or_close"
+		}
+	}
+	if revState.hasLocalRework && action == "" {
+		action = "review_rework_or_resume"
+	}
+	return reasons, action
+}
+
+func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolvedWindow) ([]string, string, []FlowReviewCandidate) {
+	if state == FlowUnitStateDelivered || state == FlowUnitStateCancelled {
+		return []string{}, "", nil
+	}
+	reasons := make([]string, 0, 8)
 	action := ""
 	if state == FlowUnitStateAwaitingDelivery {
 		reasons = append(reasons, "awaiting_delivery")
@@ -1680,7 +1742,7 @@ func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolv
 				action = act
 			}
 		}
-		return reasons, action
+		return reasons, action, nil
 	}
 	if hasOpenDecisionAt(ds, reqID, w) {
 		reasons = append(reasons, "owner_decision")
@@ -1694,6 +1756,8 @@ func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolv
 			action = "unblock_or_recover"
 		}
 	}
+	revState := evaluateLiveReviewWaitsForUnit(ds, reqID, w)
+	reasons, action = appendLiveReviewWaitReasons(reasons, action, revState)
 	if hasOpenReviewOrCheckAt(ds, reqID, w) {
 		reasons = append(reasons, "check_running")
 	}
@@ -1703,7 +1767,7 @@ func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolv
 			action = "start_request"
 		}
 	}
-	return reasons, action
+	return reasons, action, revState.candidates
 }
 
 func hasOpenDecisionAt(ds flowProjectDataset, reqID string, w resolvedWindow) bool {
@@ -1773,6 +1837,18 @@ func hasOpenReviewOrCheckAt(ds flowProjectDataset, reqID string, w resolvedWindo
 			return true
 		}
 	}
+	runs := ds.metrics.acceptanceRuns[reqID]
+	if len(runs) > 0 {
+		idx := indexAcceptanceRuns(runs)
+		for _, ar := range runs {
+			if !w.beforeEnd(ar.CreatedAt) || isAcceptanceRunSupersededInWindow(ar, idx, w) {
+				continue
+			}
+			if ar.FinishedAt == nil || !w.beforeEnd(*ar.FinishedAt) {
+				return true
+			}
+		}
+	}
 	for _, chk := range ds.checksByReq[reqID] {
 		if w.beforeEnd(chk.StartedAtTime) && (chk.FinishedAtTime == nil || !w.beforeEnd(*chk.FinishedAtTime)) {
 			return true
@@ -1801,6 +1877,7 @@ func addFlowWaitsBreakdown(dst *FlowWaitsBreakdown, src FlowWaitsBreakdown) {
 	dst.BlockWaitMS += src.BlockWaitMS
 	dst.ReviewQueueWaitMS += src.ReviewQueueWaitMS
 	dst.ReviewRunWaitMS += src.ReviewRunWaitMS
+	dst.AcceptanceChecksWaitMS += src.AcceptanceChecksWaitMS
 	dst.ExternalChecksWaitMS += src.ExternalChecksWaitMS
 	dst.CheckWaitMS += src.CheckWaitMS
 	dst.DeliveryWaitMS += src.DeliveryWaitMS

@@ -624,6 +624,12 @@ func validOptStatsUUID(raw *string) bool {
 }
 
 func validReviewStatsRound(rd store.RequestReviewRoundMetrics) bool {
+	if rd.CardID != "" && !validCanonicalID(rd.CardID) {
+		return false
+	}
+	if rd.ResultVersion < 0 {
+		return false
+	}
 	return validCanonicalID(rd.ReviewID) &&
 		validOptStatsUUID(rd.RetryOf) &&
 		domain.ValidRequestReviewState(rd.State) &&
@@ -638,6 +644,11 @@ func validReviewStatsRound(rd store.RequestReviewRoundMetrics) bool {
 }
 
 func validReviewStatsInterval(iv store.RequestReviewACPInterval) bool {
+	for _, id := range iv.ReviewIDs {
+		if !validCanonicalID(id) {
+			return false
+		}
+	}
 	return store.ValidRequestReviewACPIntervalKind(iv.Kind) &&
 		validStatsWindow(iv.Window) &&
 		validOptStatsUUID(iv.ReviewID) &&
@@ -744,9 +755,11 @@ func formatRequestStatsText(rep store.RequestMetricsReport) string {
 		flowLine += " rejected_at=" + sanitizeOutcomeInline(*rep.Flow.RejectedAt)
 	}
 	lines = append(lines, flowLine)
-	lines = append(lines, fmt.Sprintf("Waits: owner_decision_ms=%d blocked_ms=%d combined_human_wait_ms=%d",
+	lines = append(lines, fmt.Sprintf("Waits: owner_decision_ms=%d acp_blocked_ms=%d event_blocked_ms=%d total_blocked_ms=%d combined_human_wait_ms=%d",
 		rep.Waits.OwnerDecisionWaitMS,
 		rep.Waits.BlockedMS,
+		rep.Waits.EventBlockedMS,
+		rep.Waits.TotalBlockedMS,
 		rep.Waits.CombinedHumanWaitMS,
 	))
 	lines = append(lines, fmt.Sprintf("Autonomy: owner_decisions_asked=%d answered=%d open=%d | owner_messages=%d recoveries=%d other=%d | completed_without_recorded_owner_help=%s",
@@ -805,6 +818,28 @@ func validateFlowStatsOptions(opts statsOptions) error {
 	return nil
 }
 
+func validFlowReviewCandidate(c store.FlowReviewCandidate) bool {
+	if c.CardID != "" && !validCanonicalID(c.CardID) {
+		return false
+	}
+	if c.ReviewID != "" && !validCanonicalID(c.ReviewID) {
+		return false
+	}
+	if c.RepeatStopID != "" && !validCanonicalID(c.RepeatStopID) {
+		return false
+	}
+	if c.ResultVersion < 0 {
+		return false
+	}
+	if c.PauseMode != "" && c.PauseMode != domain.ReviewPauseModeLocalRework && c.PauseMode != domain.ReviewPauseModePaused {
+		return false
+	}
+	if c.ReadyAt != "" && !validStatsTimestamp(c.ReadyAt) {
+		return false
+	}
+	return true
+}
+
 func validFlowStatsReport(body []byte) bool {
 	var r store.ProjectFlowMetricsReport
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -812,13 +847,32 @@ func validFlowStatsReport(body []byte) bool {
 	if err := dec.Decode(&r); err != nil || dec.Decode(new(any)) != io.EOF {
 		return false
 	}
-	return validCanonicalID(r.ProjectID) &&
-		r.SnapshotID != "" &&
-		validStatsTimestamp(r.Window.AsOf) &&
-		validStatsTimestamp(r.Window.From) &&
-		validStatsTimestamp(r.Window.To) &&
-		domain.ValidFlowTimezone(r.Window.Timezone) &&
-		r.Series != nil
+	if !validCanonicalID(r.ProjectID) ||
+		r.SnapshotID == "" ||
+		!validStatsTimestamp(r.Window.AsOf) ||
+		!validStatsTimestamp(r.Window.From) ||
+		!validStatsTimestamp(r.Window.To) ||
+		!domain.ValidFlowTimezone(r.Window.Timezone) ||
+		r.Series == nil {
+		return false
+	}
+	if r.Unit != nil {
+		for _, c := range r.Unit.Item.ReviewCandidates {
+			if !validFlowReviewCandidate(c) {
+				return false
+			}
+		}
+	}
+	if r.List != nil {
+		for _, it := range r.List.Items {
+			for _, c := range it.ReviewCandidates {
+				if !validFlowReviewCandidate(c) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func validProjectStatsReport(body []byte) bool {

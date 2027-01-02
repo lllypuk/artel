@@ -41,6 +41,10 @@ func (r loadedRequest) UsesReviewFlow() bool {
 	return domain.ProtocolUsesReviewFlow(r.ProtocolVersion)
 }
 
+func (r loadedRequest) UsesTaskResult() bool {
+	return domain.ProtocolUsesTaskResult(r.ProtocolVersion)
+}
+
 func (r loadedRequest) HasSupportedProtocol() bool {
 	return domain.SupportedRequestProtocol(r.ProtocolVersion)
 }
@@ -212,6 +216,8 @@ type loadedTurn struct {
 type loadedReview struct {
 	ID                  string
 	RequestID           string
+	CardID              string
+	ResultVersion       int64
 	Round               int
 	Cycle               int
 	BaseRevision        string
@@ -251,6 +257,9 @@ type loadedAcceptanceRun struct {
 	ID              string
 	RunGroupID      string
 	RequestID       string
+	CardID          string
+	ResultVersion   int64
+	Attempt         int
 	CheckID         string
 	CriteriaVersion int64
 	Revision        string
@@ -259,6 +268,7 @@ type loadedAcceptanceRun struct {
 	RequestedBy     string
 	SupersededBy    string
 	CreatedAt       time.Time
+	StartedAt       *time.Time
 	FinishedAt      *time.Time
 }
 
@@ -1049,7 +1059,130 @@ func loadReviewsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID s
 		}
 		out[lr.RequestID] = append(out[lr.RequestID], lr)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	if err := loadCardReviewsIntoScopeTx(ctx, tx, projectID, requestID, out); err != nil {
+		return out, err
+	}
+	for reqID, list := range out {
+		slices.SortStableFunc(list, compareLoadedReviews)
+		out[reqID] = list
+	}
+	return out, nil
+}
+
+func compareLoadedReviews(a, b loadedReview) int {
+	if a.CreatedAt.Before(b.CreatedAt) {
+		return -1
+	}
+	if a.CreatedAt.After(b.CreatedAt) {
+		return 1
+	}
+	if c := strings.Compare(a.CardID, b.CardID); c != 0 {
+		return c
+	}
+	if a.Round != b.Round {
+		if a.Round < b.Round {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.ID, b.ID)
+}
+
+func loadCardReviewsIntoScopeTx(ctx context.Context, tx *sql.Tx, projectID, requestID string, out map[string][]loadedReview) error {
+	exists, err := hasTable(ctx, tx, "card_reviews")
+	if err != nil || !exists {
+		return err
+	}
+	const base = `SELECT cr.request_id, cr.card_id, cr.result_version, cr.round, cr.cycle, cr.base_revision, cr.head_revision, cr.state, cr.record
+ FROM card_reviews cr
+ JOIN work_requests w ON w.id=cr.request_id`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE cr.request_id=? ORDER BY cr.rowid ASC", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE w.project_id=? ORDER BY cr.rowid ASC", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY cr.rowid ASC")
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		lr, err := scanLoadedCardReview(rows)
+		if err != nil {
+			return err
+		}
+		out[lr.RequestID] = append(out[lr.RequestID], lr)
+	}
+	return rows.Err()
+}
+
+func scanLoadedCardReview(row rowScanner) (loadedReview, error) {
+	var reqID, cardID, baseRev, headRev, state string
+	var resultVer int64
+	var round, cycle int
+	var raw []byte
+	if err := row.Scan(&reqID, &cardID, &resultVer, &round, &cycle, &baseRev, &headRev, &state, &raw); err != nil {
+		return loadedReview{}, err
+	}
+	var cr domain.CardReview
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		return loadedReview{}, err
+	}
+	createdAt, err := parseRequiredRFC3339(cr.CreatedAt)
+	if err != nil {
+		return loadedReview{}, err
+	}
+	var startedAt, finishedAt *time.Time
+	if cr.StartedAt != "" {
+		ts, err := parseRequiredRFC3339(cr.StartedAt)
+		if err != nil {
+			return loadedReview{}, err
+		}
+		startedAt = &ts
+	}
+	if cr.FinishedAt != "" {
+		ts, err := parseRequiredRFC3339(cr.FinishedAt)
+		if err != nil {
+			return loadedReview{}, err
+		}
+		finishedAt = &ts
+	}
+	lr := loadedReview{
+		ID:              cr.ID,
+		RequestID:       reqID,
+		CardID:          cardID,
+		ResultVersion:   resultVer,
+		Round:           round,
+		Cycle:           cycle,
+		BaseRevision:    baseRev,
+		HeadRevision:    headRev,
+		State:           domain.RequestReviewState(state),
+		CreatedAt:       createdAt,
+		StartedAt:       startedAt,
+		FinishedAt:      finishedAt,
+		StopReason:      cr.StopReason,
+		TelemetryStatus: domain.RequestReviewTelemetryUnknown,
+	}
+	if cr.Telemetry != nil && cr.State != domain.RequestReviewPending && cr.State != domain.RequestReviewRunning && cr.State != domain.RequestReviewInterrupted {
+		if domain.ValidRequestReviewTelemetryStatus(cr.Telemetry.Status) {
+			lr.TelemetryStatus = cr.Telemetry.Status
+		}
+		if cr.Telemetry.DurationMS != nil && *cr.Telemetry.DurationMS >= 0 {
+			v := *cr.Telemetry.DurationMS
+			lr.TelemetryDurationMS = &v
+		}
+		if cr.Telemetry.Tokens != nil && *cr.Telemetry.Tokens >= 0 {
+			v := *cr.Telemetry.Tokens
+			lr.TelemetryTokens = &v
+		}
+	}
+	return lr, nil
 }
 
 func scanLoadedReview(row rowScanner) (loadedReview, error) {
@@ -1202,7 +1335,14 @@ func loadAcceptanceRunsForScope(ctx context.Context, tx *sql.Tx, projectID, requ
 		if err != nil {
 			return out, err
 		}
-		var finishedAt *time.Time
+		var startedAt, finishedAt *time.Time
+		if run.StartedAt != "" {
+			st, err := parseRequiredRFC3339(run.StartedAt)
+			if err != nil {
+				return out, err
+			}
+			startedAt = &st
+		}
 		if run.FinishedAt != "" {
 			ft, err := parseRequiredRFC3339(run.FinishedAt)
 			if err != nil {
@@ -1222,10 +1362,85 @@ func loadAcceptanceRunsForScope(ctx context.Context, tx *sql.Tx, projectID, requ
 			RequestedBy:     run.RequestedBy,
 			SupersededBy:    supersededBy,
 			CreatedAt:       createdAt,
+			StartedAt:       startedAt,
 			FinishedAt:      finishedAt,
 		})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	if err := loadCardAcceptanceRunsIntoScopeTx(ctx, tx, projectID, requestID, out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func loadCardAcceptanceRunsIntoScopeTx(ctx context.Context, tx *sql.Tx, projectID, requestID string, out map[string][]loadedAcceptanceRun) error {
+	exists, err := hasTable(ctx, tx, "card_acceptance_runs")
+	if err != nil || !exists {
+		return err
+	}
+	const base = `SELECT id, request_id, card_id, result_version, attempt, criteria_version, check_id, revision, state, summary, started_at, finished_at, superseded_by, created_at
+ FROM card_acceptance_runs`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE request_id=? ORDER BY created_at ASC, rowid ASC", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE project_id=? ORDER BY created_at ASC, rowid ASC", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY created_at ASC, rowid ASC")
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			id, reqID, cardID, checkID, rev, state, summary, startRaw, finRaw, supBy, createdRaw string
+			resultVer, critVer                                                                   int64
+			attempt                                                                              int
+		)
+		if err := rows.Scan(&id, &reqID, &cardID, &resultVer, &attempt, &critVer, &checkID, &rev, &state, &summary, &startRaw, &finRaw, &supBy, &createdRaw); err != nil {
+			return err
+		}
+		createdAt, err := parseRequiredRFC3339(createdRaw)
+		if err != nil {
+			return err
+		}
+		var startedAt, finishedAt *time.Time
+		if startRaw != "" {
+			st, err := parseRequiredRFC3339(startRaw)
+			if err != nil {
+				return err
+			}
+			startedAt = &st
+		}
+		if finRaw != "" {
+			ft, err := parseRequiredRFC3339(finRaw)
+			if err != nil {
+				return err
+			}
+			finishedAt = &ft
+		}
+		out[reqID] = append(out[reqID], loadedAcceptanceRun{
+			ID:              id,
+			RequestID:       reqID,
+			CardID:          cardID,
+			ResultVersion:   resultVer,
+			Attempt:         attempt,
+			CheckID:         checkID,
+			CriteriaVersion: critVer,
+			Revision:        rev,
+			State:           domain.AcceptanceCheckRunState(state),
+			Summary:         summary,
+			SupersededBy:    supBy,
+			CreatedAt:       createdAt,
+			StartedAt:       startedAt,
+			FinishedAt:      finishedAt,
+		})
+	}
+	return rows.Err()
 }
 
 func loadAcceptanceWaiversForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedAcceptanceWaiver, error) {

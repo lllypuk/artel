@@ -63,9 +63,9 @@ Enforce these rules without exception:
 
 ## Release & Compatibility Facts
 
-- **Current pure-Go release (`v0.9.3`, SQLite schema v52):** installs 4 pure-Go binaries
+- **Current pure-Go release (`v0.9.4`, SQLite schema v52):** installs 4 pure-Go binaries
   (`artel`, `arteld`, `artelctl`, `arteltui`) with zero Node/Pi build dependencies.
-  - All 4 binaries report matching `--version` (e.g. `artelctl 0.9.3`).
+  - All 4 binaries report matching `--version` (e.g. `artelctl 0.9.4`).
   - New `coordinator`-mode requests default to **`task_result_v1`** (per-task isolated Git
     worktrees/branches `artel/task/<card-id>`, immutable `card_results`, per-card mandatory
     `revmux` review budgets/continuations/pauses, optional explicit `--review-policy mvp` with
@@ -120,7 +120,7 @@ expected `--version`, backs up existing binaries into `${XDG_DATA_HOME:-$HOME/.l
 and swaps binaries atomically without `sudo`.
 
 ```sh
-# Install latest published GitHub release (or pin --version v0.9.3):
+# Install latest published GitHub release (or pin --version v0.9.4):
 ./install.sh install --json
 
 # Upgrade when arteld is stopped (fail-closed exit 3 if arteld is running):
@@ -131,7 +131,7 @@ and swaps binaries atomically without `sudo`.
 ./install.sh upgrade --restart --yes --json
 
 # Offline / local alternatives:
-./install.sh install --from-tarball /path/to/artel-0.9.3-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
+./install.sh install --from-tarball /path/to/artel-0.9.4-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
 ./install.sh install --from-source /abs/path/to/artel-checkout --json
 ```
 

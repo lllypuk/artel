@@ -590,3 +590,78 @@ func TestStatsCLIResponseValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestStatsCLITaskResultReviewFlowAndWaitSeparation(t *testing.T) {
+	rep := store.RequestMetricsReport{
+		ProjectID: uuid.NewV4().String(),
+		RequestID: uuid.NewV4().String(),
+		Window:    store.MetricsWindow{AsOf: "2027-01-02T10:00:00Z"},
+		Flow:      store.RequestFlow{State: "in_progress", CreatedAt: "2027-01-02T09:00:00Z"},
+		Waits: store.WaitMetric{
+			OwnerDecisionWaitMS: 1000,
+			BlockedMS:           0,
+			EventBlockedMS:      60000,
+			TotalBlockedMS:      60000,
+			CombinedHumanWaitMS: 1000,
+		},
+	}
+	text := formatRequestStatsText(rep)
+	want := "Waits: owner_decision_ms=1000 acp_blocked_ms=0 event_blocked_ms=60000 total_blocked_ms=60000 combined_human_wait_ms=1000"
+	if !strings.Contains(text, want) {
+		t.Fatalf("expected explicit ACP vs event block separation in stats request text, got:\n%s", text)
+	}
+
+	cid, rid, stopID := uuid.NewV4().String(), uuid.NewV4().String(), uuid.NewV4().String()
+	validRound := store.RequestReviewRoundMetrics{
+		ReviewID: rid, CardID: cid, ResultVersion: 2, Round: 1, Cycle: 1,
+		State: domain.RequestReviewPassed, CreatedAt: "2027-01-02T10:00:00Z",
+		Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryUnknown, Source: domain.RequestReviewTelemetrySourceNone},
+	}
+	if !validReviewStatsRound(validRound) {
+		t.Fatal("expected valid card_review round to pass validation")
+	}
+	badRound := validRound
+	badRound.CardID = "not-a-uuid"
+	if validReviewStatsRound(badRound) {
+		t.Fatal("expected invalid card_id on round to be rejected")
+	}
+
+	validIV := store.RequestReviewACPInterval{
+		Kind:      store.ReviewIntervalDuringReview,
+		Window:    store.MetricsWindow{AsOf: "2027-01-02T10:00:00Z"},
+		ReviewIDs: []string{rid},
+	}
+	if !validReviewStatsInterval(validIV) {
+		t.Fatal("expected valid interval with review_ids to pass validation")
+	}
+	badIV := validIV
+	badIV.ReviewIDs = []string{rid, "bad-uuid"}
+	if validReviewStatsInterval(badIV) {
+		t.Fatal("expected invalid UUID inside review_ids to be rejected")
+	}
+
+	validFlow := store.ProjectFlowMetricsReport{
+		ProjectID: uuid.NewV4().String(), SnapshotID: "snap-1",
+		Window: store.FlowMetricsWindow{
+			AsOf: "2027-01-02T10:00:00Z", From: "2027-01-01T00:00:00Z", To: "2027-01-02T10:00:00Z",
+			Timezone: "UTC", Bucket: store.FlowBucketDay,
+		},
+		Series: []store.FlowSeriesBucket{},
+		Unit: &store.FlowUnitHistory{
+			Item: store.FlowUnitListItem{
+				ReviewCandidates: []store.FlowReviewCandidate{{
+					CardID: cid, ReviewID: rid, ResultVersion: 2,
+					PauseMode: domain.ReviewPauseModeLocalRework, RepeatStopID: stopID,
+					ReadyAt: "2027-01-02T09:59:00Z",
+				}},
+			},
+		},
+	}
+	if !validFlowStatsReport(mustStatsJSON(t, validFlow)) {
+		t.Fatal("expected valid flow report with review_candidates to pass validation")
+	}
+	validFlow.Unit.Item.ReviewCandidates[0].PauseMode = "bogus_mode"
+	if validFlowStatsReport(mustStatsJSON(t, validFlow)) {
+		t.Fatal("expected invalid pause_mode in flow review_candidates to be rejected")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -376,7 +377,7 @@ func buildLiveMetrics(ds metricsDataset, timelines map[string]cardTimeline, asOf
 		Blocked:           []LiveBlockedItem{},
 		DependencyWaiting: []LiveDependencyWaitItem{},
 	}
-	reqBlocked, openDecs := indexLiveRequestBlockers(ds, asOf)
+	blockers := indexLiveRequestBlockers(ds, asOf)
 	turnIndex := indexTurnsByAssignment(ds.turns)
 
 	for _, a := range ds.assignments {
@@ -393,7 +394,7 @@ func buildLiveMetrics(ds metricsDataset, timelines map[string]cardTimeline, asOf
 		case "blocked":
 			live.Blocked = append(live.Blocked, buildLiveBlockedItem(a, req, ds, turnIndex, asOf))
 		case "idle":
-			if item, ok := buildLiveQueuedItem(a, req, ds, timelines, turnIndex, reqBlocked, openDecs, asOf); ok {
+			if item, ok := buildLiveQueuedItem(a, req, ds, timelines, turnIndex, blockers, asOf); ok {
 				live.Queued = append(live.Queued, item)
 			}
 		}
@@ -424,34 +425,118 @@ func indexTurnsByAssignment(turns []loadedTurn) assignmentTurnIndex {
 	return idx
 }
 
-func indexLiveRequestBlockers(ds metricsDataset, asOf time.Time) (reqBlocked map[string]bool, openDecs map[string]int) {
-	reqBlocked = make(map[string]bool)
-	openDecs = make(map[string]int)
+type liveRequestBlockers struct {
+	reqBlocked  map[string]bool
+	cardBlocked map[string]bool
+	openDecs    map[string]int
+}
+
+func indexLiveRequestBlockers(ds metricsDataset, asOf time.Time) liveRequestBlockers {
+	out := liveRequestBlockers{
+		reqBlocked:  make(map[string]bool),
+		cardBlocked: make(map[string]bool),
+		openDecs:    make(map[string]int),
+	}
 	for _, a := range ds.assignments {
-		if a.Phase == "blocked" {
-			reqBlocked[a.RequestID] = true
+		if a.Phase != "blocked" {
+			continue
+		}
+		req := ds.requestByID[a.RequestID]
+		if req.UsesTaskResult() && a.Participant != domain.Coordinator {
+			out.cardBlocked[a.Participant] = true
+		} else {
+			out.reqBlocked[a.RequestID] = true
 		}
 	}
-	// A pending or running review or acceptance check excludes the entire
-	// request from eligibleACP, even when a participant has a directed wake.
-	for reqID := range ds.reviews {
-		if requestHasActiveReviewAt(reqID, ds, asOf) {
-			reqBlocked[reqID] = true
+	// Request-level pending/running reviews or acceptance checks exclude the whole
+	// request; card-level reviews/checks in task_result_v1 exclude ONLY that card.
+	for reqID, list := range ds.reviews {
+		for _, rv := range list {
+			if rv.CreatedAt.After(asOf) || (rv.FinishedAt != nil && !rv.FinishedAt.After(asOf)) {
+				continue
+			}
+			if rv.CardID != "" {
+				out.cardBlocked[rv.CardID] = true
+			} else {
+				out.reqBlocked[reqID] = true
+			}
 		}
 	}
-	for reqID := range ds.acceptanceRuns {
-		if requestHasActiveAcceptanceCheckAt(reqID, ds, asOf) {
-			reqBlocked[reqID] = true
+	for reqID, list := range ds.acceptanceRuns {
+		runIdx := indexAcceptanceRuns(list)
+		for _, run := range list {
+			if !isAcceptanceRunActiveAt(run, runIdx, asOf) {
+				continue
+			}
+			if run.CardID != "" {
+				out.cardBlocked[run.CardID] = true
+			} else {
+				out.reqBlocked[reqID] = true
+			}
 		}
 	}
 	for reqID, list := range ds.decisions {
 		for _, d := range list {
 			if !d.Answered {
-				openDecs[reqID]++
+				out.openDecs[reqID]++
 			}
 		}
 	}
-	return reqBlocked, openDecs
+	return out
+}
+
+type acceptanceRunIndex struct {
+	byID           map[string]loadedAcceptanceRun
+	groupCreatedAt map[string]time.Time
+}
+
+func indexAcceptanceRuns(runs []loadedAcceptanceRun) acceptanceRunIndex {
+	idx := acceptanceRunIndex{
+		byID:           make(map[string]loadedAcceptanceRun, len(runs)),
+		groupCreatedAt: make(map[string]time.Time),
+	}
+	for _, r := range runs {
+		idx.byID[r.ID] = r
+		if r.RunGroupID != "" {
+			if prev, ok := idx.groupCreatedAt[r.RunGroupID]; !ok || r.CreatedAt.Before(prev) {
+				idx.groupCreatedAt[r.RunGroupID] = r.CreatedAt
+			}
+		}
+	}
+	return idx
+}
+
+func acceptanceRunSupersededAt(run loadedAcceptanceRun, idx acceptanceRunIndex) (time.Time, bool) {
+	if run.SupersededBy == "" {
+		return time.Time{}, false
+	}
+	if next, ok := idx.byID[run.SupersededBy]; ok {
+		return next.CreatedAt, true
+	}
+	if ts, ok := idx.groupCreatedAt[run.SupersededBy]; ok {
+		return ts, true
+	}
+	return time.Time{}, false
+}
+
+func isAcceptanceRunSupersededAt(run loadedAcceptanceRun, idx acceptanceRunIndex, at time.Time) bool {
+	if run.SupersededBy == "" {
+		return false
+	}
+	if supAt, ok := acceptanceRunSupersededAt(run, idx); ok {
+		return !supAt.After(at)
+	}
+	return true
+}
+
+func isAcceptanceRunActiveAt(run loadedAcceptanceRun, idx acceptanceRunIndex, at time.Time) bool {
+	if run.CreatedAt.After(at) {
+		return false
+	}
+	if isAcceptanceRunSupersededAt(run, idx, at) {
+		return false
+	}
+	return run.FinishedAt == nil || run.FinishedAt.After(at)
 }
 
 func assignmentRoleAndCard(ds metricsDataset, participant string) (role string, cardID, cardStage *string) {
@@ -565,8 +650,11 @@ func hasParticipantTurnClaimedAfter(turns []loadedTurn, since, asOf time.Time) b
 	return false
 }
 
-func hasReviewCreatedAfter(reviews []loadedReview, since, asOf time.Time) bool {
+func hasReviewCreatedAfterForParticipant(reviews []loadedReview, participant string, since, asOf time.Time) bool {
 	for _, r := range reviews {
+		if r.CardID != "" && participant != domain.Coordinator && r.CardID != participant {
+			continue
+		}
 		if r.CreatedAt.After(since) && !r.CreatedAt.After(asOf) {
 			return true
 		}
@@ -584,7 +672,7 @@ func isParticipantBlockEventResolved(reqID string, ev loadedBlockEvent, ds metri
 	if hasParticipantTurnClaimedAfter(turns, ev.OccurredAt, asOf) {
 		return true
 	}
-	if ev.BlockSource == domain.RequestBlockSourceReview && hasReviewCreatedAfter(ds.reviews[reqID], ev.OccurredAt, asOf) {
+	if ev.BlockSource == domain.RequestBlockSourceReview && hasReviewCreatedAfterForParticipant(ds.reviews[reqID], ev.Participant, ev.OccurredAt, asOf) {
 		return true
 	}
 	return false
@@ -827,17 +915,19 @@ func isAssignmentQueued(
 	a loadedAssignment,
 	req loadedRequest,
 	ds metricsDataset,
-	reqBlocked map[string]bool,
-	openDecs map[string]int,
+	blockers liveRequestBlockers,
 ) bool {
 	if proj, ok := ds.projects[a.ProjectID]; ok && proj.Archived {
 		return false
 	}
-	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || req.PlanApprovalPending() || reqBlocked[a.RequestID] || ds.hardPaused[a.RequestID] || ds.frozenMT[a.RequestID] {
+	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || req.PlanApprovalPending() || blockers.reqBlocked[a.RequestID] || ds.hardPaused[a.RequestID] || ds.frozenMT[a.RequestID] {
 		return false
 	}
 	if a.Participant == domain.Coordinator {
-		return openDecs[a.RequestID] == 0 && (a.Directed || a.Wake > a.Consumed)
+		return blockers.openDecs[a.RequestID] == 0 && (a.Directed || a.Wake > a.Consumed)
+	}
+	if blockers.cardBlocked[a.Participant] {
+		return false
 	}
 	if req.State != "in_progress" {
 		return false
@@ -856,11 +946,10 @@ func buildLiveQueuedItem(
 	ds metricsDataset,
 	timelines map[string]cardTimeline,
 	idx assignmentTurnIndex,
-	reqBlocked map[string]bool,
-	openDecs map[string]int,
+	blockers liveRequestBlockers,
 	asOf time.Time,
 ) (LiveQueuedItem, bool) {
-	if !isAssignmentQueued(a, req, ds, reqBlocked, openDecs) {
+	if !isAssignmentQueued(a, req, ds, blockers) {
 		return LiveQueuedItem{}, false
 	}
 	role, cardID, cardStage := assignmentRoleAndCard(ds, a.Participant)
@@ -1518,7 +1607,7 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 			consider(*rv.FinishedAt)
 		}
 	}
-	considerAcceptanceCheckCoordinatorWakes(req.ID, ds, consider)
+	considerAcceptanceCheckCoordinatorWakes(req.ID, ds, asOf, consider)
 	if req.UsesReviewFlow() {
 		for _, turn := range ds.turns {
 			if turn.EndedAt == nil || !wakeCandidateImproves(*turn.EndedAt, consumedAt, asOf, found, earliest) {
@@ -1633,7 +1722,19 @@ func countGroupUnwaivedFailures(runs []loadedAcceptanceRun, waived map[string]bo
 	return hard, codeFail
 }
 
-func considerAcceptanceCheckCoordinatorWakes(reqID string, ds metricsDataset, consider func(time.Time)) {
+func acceptanceRunGroupKey(r loadedAcceptanceRun) string {
+	if r.RunGroupID != "" {
+		return "req:" + r.RunGroupID
+	}
+	if r.CardID != "" {
+		return "card:" + r.CardID + ":" + strconv.FormatInt(r.ResultVersion, 10) + ":" +
+			strconv.FormatInt(r.CriteriaVersion, 10) + ":" + r.Revision + ":" +
+			strconv.Itoa(r.Attempt) + ":" + r.CreatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	return "run:" + r.ID
+}
+
+func considerAcceptanceCheckCoordinatorWakes(reqID string, ds metricsDataset, asOf time.Time, consider func(time.Time)) {
 	runs := ds.acceptanceRuns[reqID]
 	if len(runs) == 0 {
 		return
@@ -1641,24 +1742,33 @@ func considerAcceptanceCheckCoordinatorWakes(reqID string, ds metricsDataset, co
 	groups := make(map[string][]loadedAcceptanceRun)
 	var groupOrder []string
 	for _, r := range runs {
-		if _, ok := groups[r.RunGroupID]; !ok {
-			groupOrder = append(groupOrder, r.RunGroupID)
+		if r.CreatedAt.After(asOf) {
+			continue
 		}
-		groups[r.RunGroupID] = append(groups[r.RunGroupID], r)
+		gk := acceptanceRunGroupKey(r)
+		if _, ok := groups[gk]; !ok {
+			groupOrder = append(groupOrder, gk)
+		}
+		groups[gk] = append(groups[gk], r)
 	}
 	waivers := ds.acceptanceWaivers[reqID]
 	for _, gid := range groupOrder {
-		considerAcceptanceGroupWakes(groups[gid], waivers, consider)
+		grp := groups[gid]
+		grpWaivers := waivers
+		if len(grp) > 0 && grp[0].CardID != "" {
+			grpWaivers = nil
+		}
+		considerAcceptanceGroupWakes(grp, grpWaivers, asOf, consider)
 	}
 }
 
-func considerAcceptanceGroupWakes(group []loadedAcceptanceRun, waivers []loadedAcceptanceWaiver, consider func(time.Time)) {
+func considerAcceptanceGroupWakes(group []loadedAcceptanceRun, waivers []loadedAcceptanceWaiver, asOf time.Time, consider func(time.Time)) {
 	if len(group) == 0 {
 		return
 	}
 	var groupEnd time.Time
 	for _, r := range group {
-		if r.FinishedAt == nil {
+		if r.FinishedAt == nil || r.FinishedAt.After(asOf) {
 			return
 		}
 		if r.FinishedAt.After(groupEnd) {
@@ -1708,9 +1818,20 @@ func requestBlockedAt(reqID string, ds metricsDataset, at time.Time) bool {
 	return hasOpenRequestEventBlockAt(reqID, ds, at)
 }
 
-func collectUnblockFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, []time.Time) {
+func assignmentAppliesInTaskResult(req loadedRequest, targetParticipant, itemParticipant string) bool {
+	if !req.UsesTaskResult() || targetParticipant == domain.Coordinator {
+		return true
+	}
+	return itemParticipant == "" || itemParticipant == domain.Coordinator || itemParticipant == targetParticipant
+}
+
+func collectUnblockFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, asOf time.Time) (time.Time, []time.Time) {
+	req := ds.requestByID[a.RequestID]
 	var unblockTimes []time.Time
-	for _, m := range ds.messages[reqID] {
+	for _, m := range ds.messages[a.RequestID] {
+		if !assignmentAppliesInTaskResult(req, a.Participant, m.Recipient) {
+			continue
+		}
 		if m.ReleasedBlock && !m.CreatedAt.After(asOf) {
 			unblockTimes = append(unblockTimes, m.CreatedAt)
 			if m.CreatedAt.After(eligible) {
@@ -1718,7 +1839,10 @@ func collectUnblockFloors(eligible time.Time, reqID string, ds metricsDataset, a
 			}
 		}
 	}
-	for _, ev := range ds.blockEvents[reqID] {
+	for _, ev := range ds.blockEvents[a.RequestID] {
+		if !assignmentAppliesInTaskResult(req, a.Participant, ev.Participant) {
+			continue
+		}
 		if ev.ResolvedAt != nil && !ev.ResolvedAt.After(asOf) {
 			unblockTimes = append(unblockTimes, *ev.ResolvedAt)
 			if ev.ResolvedAt.After(eligible) {
@@ -1729,11 +1853,12 @@ func collectUnblockFloors(eligible time.Time, reqID string, ds metricsDataset, a
 	return eligible, unblockTimes
 }
 
-func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+func applyBlockSuppressionFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+	req := ds.requestByID[a.RequestID]
 	var hasRequestTurn bool
 	var unblockTimes []time.Time
 	for _, t := range ds.turns {
-		if t.RequestID != reqID {
+		if t.RequestID != a.RequestID || !assignmentAppliesInTaskResult(req, a.Participant, t.Participant) {
 			continue
 		}
 		hasRequestTurn = true
@@ -1751,10 +1876,10 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 		}
 	}
 	var extra []time.Time
-	eligible, extra = collectUnblockFloors(eligible, reqID, ds, asOf)
+	eligible, extra = collectUnblockFloors(eligible, a, ds, asOf)
 	unblockTimes = append(unblockTimes, extra...)
-	if !hasRequestTurn {
-		for _, m := range ds.messages[reqID] {
+	if !hasRequestTurn && !req.UsesTaskResult() {
+		for _, m := range ds.messages[a.RequestID] {
 			if m.Author == "arteld" && !m.NonBlockingNotice && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
 				if !slices.ContainsFunc(unblockTimes, func(u time.Time) bool { return !u.Before(m.CreatedAt) }) {
 					return time.Time{}, false
@@ -1765,13 +1890,20 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 	return eligible, true
 }
 
-func applyReviewAndAcceptanceFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) time.Time {
-	for _, rv := range ds.reviews[reqID] {
+func applyReviewAndAcceptanceFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, asOf time.Time) time.Time {
+	req := ds.requestByID[a.RequestID]
+	for _, rv := range ds.reviews[a.RequestID] {
+		if rv.CardID != "" && !assignmentAppliesInTaskResult(req, a.Participant, rv.CardID) {
+			continue
+		}
 		if end := rv.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
 			eligible = *end
 		}
 	}
-	for _, run := range ds.acceptanceRuns[reqID] {
+	for _, run := range ds.acceptanceRuns[a.RequestID] {
+		if run.CardID != "" && !assignmentAppliesInTaskResult(req, a.Participant, run.CardID) {
+			continue
+		}
 		if end := run.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
 			eligible = *end
 		}
@@ -1801,11 +1933,11 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 	if !ok {
 		return time.Time{}, false
 	}
-	eligible, ok = applyBlockSuppressionFloors(eligible, a.RequestID, ds, asOf)
+	eligible, ok = applyBlockSuppressionFloors(eligible, a, ds, asOf)
 	if !ok {
 		return time.Time{}, false
 	}
-	eligible = applyReviewAndAcceptanceFloors(eligible, a.RequestID, ds, asOf)
+	eligible = applyReviewAndAcceptanceFloors(eligible, a, ds, asOf)
 	if a.Participant == domain.Coordinator {
 		for _, d := range ds.decisions[a.RequestID] {
 			if !d.Answered || d.AnsweredAt == nil {
@@ -1828,11 +1960,13 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 }
 
 func requestHasActiveAcceptanceCheckAt(reqID string, ds metricsDataset, asOf time.Time) bool {
-	for _, run := range ds.acceptanceRuns[reqID] {
-		if run.SupersededBy != "" {
-			continue
-		}
-		if !run.CreatedAt.After(asOf) && (run.FinishedAt == nil || run.FinishedAt.After(asOf)) {
+	runs := ds.acceptanceRuns[reqID]
+	if len(runs) == 0 {
+		return false
+	}
+	idx := indexAcceptanceRuns(runs)
+	for _, run := range runs {
+		if isAcceptanceRunActiveAt(run, idx, asOf) {
 			return true
 		}
 	}
@@ -3185,9 +3319,56 @@ func buildRoleEffort(turns []loadedTurn, w resolvedWindow) RoleEffortSummary {
 	}
 }
 
-func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolvedWindow) (decIVs, blockIVs []timeInterval, unknownBlocks int) {
+func collectEventBlockedIntervals(req loadedRequest, ds metricsDataset, w resolvedWindow) []timeInterval {
+	events := ds.blockEvents[req.ID]
+	if len(events) == 0 {
+		return nil
+	}
+	msgs := ds.messages[req.ID]
+	out := make([]timeInterval, 0, len(events))
+	for _, ev := range events {
+		if ev.Participant == "" || ev.BlockSource == domain.RequestBlockSourceACP {
+			continue
+		}
+		if !w.beforeEnd(ev.OccurredAt) {
+			continue
+		}
+		end := w.asOf
+		for _, m := range msgs {
+			if m.Author == domain.RequestOwner && m.ReleasedBlock && m.Recipient == ev.Participant &&
+				!m.CreatedAt.Before(ev.OccurredAt) && m.CreatedAt.Before(end) {
+				end = m.CreatedAt
+			}
+		}
+		if ev.ResolvedAt != nil && w.beforeEnd(*ev.ResolvedAt) && ev.ResolvedAt.Before(end) {
+			end = *ev.ResolvedAt
+		}
+		if iv, ok := clipInterval(timeInterval{start: ev.OccurredAt, end: end}, w); ok {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+
+func countUnknownActiveBlockAssignments(reqID string, ds metricsDataset, hasOpenBlockTurn map[string]bool, asOf time.Time) int {
+	hasOpenBlockEvent := make(map[string]bool)
+	for _, ev := range ds.blockEvents[reqID] {
+		if ev.Participant != "" && ev.BlockSource != domain.RequestBlockSourceACP && !isParticipantBlockEventResolved(reqID, ev, ds, nil, asOf) {
+			hasOpenBlockEvent[ev.Participant] = true
+		}
+	}
+	unknown := 0
+	for _, a := range ds.assignments {
+		if a.RequestID == reqID && a.Phase == "blocked" && !hasOpenBlockTurn[a.Participant] && !hasOpenBlockEvent[a.Participant] {
+			unknown++
+		}
+	}
+	return unknown
+}
+
+func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolvedWindow) (decIVs, blockIVs, eventBlockIVs []timeInterval, unknownBlocks int) {
 	if w.startsAtOrAfter(req.terminalNonDoneAt()) {
-		return nil, nil, 0
+		return nil, nil, nil, 0
 	}
 	w.asOf = req.externalClosureHorizon(w.asOf)
 	for _, d := range ds.decisions[req.ID] {
@@ -3202,12 +3383,6 @@ func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolve
 			decIVs = append(decIVs, clipped)
 		}
 	}
-	activeBlocked := make(map[string]bool)
-	for _, a := range ds.assignments {
-		if a.RequestID == req.ID && a.Phase == "blocked" {
-			activeBlocked[a.Participant] = true
-		}
-	}
 	hasOpenBlockTurn := make(map[string]bool)
 	for _, t := range ds.turns {
 		if t.RequestID != req.ID || !t.Blocked {
@@ -3216,17 +3391,13 @@ func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolve
 		if t.UnblockedAt == nil {
 			hasOpenBlockTurn[t.Participant] = true
 		}
-		iv, ok := turnBlockedInterval(t, w)
-		if ok {
+		if iv, ok := turnBlockedInterval(t, w); ok {
 			blockIVs = append(blockIVs, iv)
 		}
 	}
-	for p := range activeBlocked {
-		if !hasOpenBlockTurn[p] {
-			unknownBlocks++
-		}
-	}
-	return decIVs, blockIVs, unknownBlocks
+	eventBlockIVs = collectEventBlockedIntervals(req, ds, w)
+	unknownBlocks = countUnknownActiveBlockAssignments(req.ID, ds, hasOpenBlockTurn, w.asOf)
+	return decIVs, blockIVs, eventBlockIVs, unknownBlocks
 }
 
 func turnBlockedInterval(t loadedTurn, w resolvedWindow) (timeInterval, bool) {
@@ -3244,14 +3415,21 @@ func turnBlockedInterval(t loadedTurn, w resolvedWindow) (timeInterval, bool) {
 	return clipInterval(timeInterval{start: *start, end: end}, w)
 }
 
-func waitMetricFromIntervals(decIVs, blockIVs []timeInterval, unknownBlocks int) WaitMetric {
+func waitMetricFromIntervals(decIVs, blockIVs, eventBlockIVs []timeInterval, unknownBlocks int) WaitMetric {
 	ownerMS := unionDurationMS(decIVs)
 	blockedMS := unionDurationMS(blockIVs)
+	eventBlockedMS := unionDurationMS(eventBlockIVs)
+	totalBlocks := make([]timeInterval, 0, len(blockIVs)+len(eventBlockIVs))
+	totalBlocks = append(totalBlocks, blockIVs...)
+	totalBlocks = append(totalBlocks, eventBlockIVs...)
+	totalBlockedMS := unionDurationMS(totalBlocks)
 	combined := unionDurationMS(append(append([]timeInterval{}, decIVs...), blockIVs...))
 	overlap := max(int64(0), ownerMS+blockedMS-combined)
 	return WaitMetric{
 		OwnerDecisionWaitMS:   ownerMS,
 		BlockedMS:             blockedMS,
+		EventBlockedMS:        eventBlockedMS,
+		TotalBlockedMS:        totalBlockedMS,
 		CombinedHumanWaitMS:   combined,
 		OverlapMS:             overlap,
 		UnknownBlockIntervals: unknownBlocks,
@@ -3259,12 +3437,12 @@ func waitMetricFromIntervals(decIVs, blockIVs []timeInterval, unknownBlocks int)
 }
 
 func buildRequestWaits(req loadedRequest, ds metricsDataset, w resolvedWindow) (WaitMetric, struct {
-	dec, blk []timeInterval
+	dec, blk, evBlk []timeInterval
 }) {
-	decIVs, blockIVs, unknown := collectRequestWaitIntervals(req, ds, w)
-	return waitMetricFromIntervals(decIVs, blockIVs, unknown), struct {
-		dec, blk []timeInterval
-	}{decIVs, blockIVs}
+	decIVs, blockIVs, eventBlockIVs, unknown := collectRequestWaitIntervals(req, ds, w)
+	return waitMetricFromIntervals(decIVs, blockIVs, eventBlockIVs, unknown), struct {
+		dec, blk, evBlk []timeInterval
+	}{decIVs, blockIVs, eventBlockIVs}
 }
 
 func earliestDecisionConfirmedAt(notifs []loadedDecisionNotification, w resolvedWindow, cutoff *time.Time) (*time.Time, bool) {
@@ -3432,22 +3610,25 @@ func buildDecisionDelivery(ds metricsDataset, reqID string, w resolvedWindow) De
 
 func buildProjectWaits(ds metricsDataset, w resolvedWindow) ProjectWaits {
 	var perReq WaitMetric
-	var allDecs, allBlocks []timeInterval
+	var allDecs, allBlocks, allEventBlocks []timeInterval
 	var unknownAll int
 	for _, r := range ds.requests {
 		rw, raw := buildRequestWaits(r, ds, w)
 		perReq.OwnerDecisionWaitMS += rw.OwnerDecisionWaitMS
 		perReq.BlockedMS += rw.BlockedMS
+		perReq.EventBlockedMS += rw.EventBlockedMS
+		perReq.TotalBlockedMS += rw.TotalBlockedMS
 		perReq.CombinedHumanWaitMS += rw.CombinedHumanWaitMS
 		perReq.OverlapMS += rw.OverlapMS
 		perReq.UnknownBlockIntervals += rw.UnknownBlockIntervals
 		allDecs = append(allDecs, raw.dec...)
 		allBlocks = append(allBlocks, raw.blk...)
+		allEventBlocks = append(allEventBlocks, raw.evBlk...)
 		unknownAll += rw.UnknownBlockIntervals
 	}
 	return ProjectWaits{
 		PerRequestTotals: perReq,
-		WallClock:        waitMetricFromIntervals(allDecs, allBlocks, unknownAll),
+		WallClock:        waitMetricFromIntervals(allDecs, allBlocks, allEventBlocks, unknownAll),
 	}
 }
 

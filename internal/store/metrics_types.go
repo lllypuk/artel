@@ -284,10 +284,15 @@ type RoleEffortSummary struct {
 	Developer   EffortMetric `json:"developer"`
 }
 
-// WaitMetric reports de-overlapped owner-decision wait and blocked-assignment durations.
+// WaitMetric reports de-overlapped owner-decision wait and blocked durations.
+// BlockedMS measures ACP turn blocks (preserving CombinedHumanWaitMS = union(decisions, acp_blocks)
+// and OverlapMS), while EventBlockedMS measures non-ACP work_blocked events (review / acceptance_check)
+// and TotalBlockedMS is the deduplicated union of both.
 type WaitMetric struct {
 	OwnerDecisionWaitMS   int64 `json:"owner_decision_wait_ms"`
 	BlockedMS             int64 `json:"blocked_ms"`
+	EventBlockedMS        int64 `json:"event_blocked_ms"`
+	TotalBlockedMS        int64 `json:"total_blocked_ms"`
 	CombinedHumanWaitMS   int64 `json:"combined_human_wait_ms"`
 	OverlapMS             int64 `json:"overlap_ms"`
 	UnknownBlockIntervals int   `json:"unknown_block_intervals"`

@@ -108,6 +108,7 @@ type FlowWaitsBreakdown struct {
 	BlockWaitMS                int64 `json:"block_wait_ms"`
 	ReviewQueueWaitMS          int64 `json:"review_queue_wait_ms"`
 	ReviewRunWaitMS            int64 `json:"review_run_wait_ms"`
+	AcceptanceChecksWaitMS     int64 `json:"acceptance_checks_wait_ms"`
 	ExternalChecksWaitMS       int64 `json:"external_checks_wait_ms"`
 	CheckWaitMS                int64 `json:"check_wait_ms"`
 	DeliveryWaitMS             int64 `json:"delivery_wait_ms"`
@@ -166,6 +167,18 @@ type FlowSummary struct {
 	UnknownDateUnits      int                         `json:"unknown_date_units"`
 }
 
+// FlowReviewCandidate summarizes one review-paused, repeat-stopped, or
+// review_candidate_ready target waiting for owner attention on a flow unit.
+type FlowReviewCandidate struct {
+	CardID        string `json:"card_id,omitempty"`
+	ReviewID      string `json:"review_id,omitempty"`
+	ResultVersion int64  `json:"result_version,omitempty"`
+	Revision      string `json:"revision,omitempty"`
+	PauseMode     string `json:"pause_mode,omitempty"`
+	RepeatStopID  string `json:"repeat_stop_id,omitempty"`
+	ReadyAt       string `json:"ready_at,omitempty"`
+}
+
 type FlowUnitListItem struct {
 	UnitID                  string                    `json:"unit_id"`
 	State                   string                    `json:"state"`
@@ -189,6 +202,7 @@ type FlowUnitListItem struct {
 	ActiveCardStages        []string                  `json:"active_card_stages"`
 	WaitReasons             []string                  `json:"wait_reasons"`
 	RequiredAction          string                    `json:"required_action,omitempty"`
+	ReviewCandidates        []FlowReviewCandidate     `json:"review_candidates,omitempty"`
 	LastActivityAt          *string                   `json:"last_activity_at,omitempty"`
 	ExternalAssisted        bool                      `json:"external_assisted"`
 	LateExternalDeclared    bool                      `json:"late_external_declared"`

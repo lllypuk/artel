@@ -1083,6 +1083,15 @@ func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int, 
 	summary := fmt.Sprintf("Время: %s · Активно ACP: %s · Ходы ACP: %d · Токены: %s",
 		FormatReportDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
 	lines = appendWrappedSection(lines, "Метрики:", summary, width, "", secret)
+	if m.Waits.OwnerDecisionWaitMS > 0 || m.Waits.BlockedMS > 0 || m.Waits.EventBlockedMS > 0 {
+		waitSummary := fmt.Sprintf("Решения: %s · Блок ACP: %s · Событ. блок (ревью/проверки): %s · Всего блок: %s",
+			FormatReportDurationMS(&m.Waits.OwnerDecisionWaitMS),
+			FormatReportDurationMS(&m.Waits.BlockedMS),
+			FormatReportDurationMS(&m.Waits.EventBlockedMS),
+			FormatReportDurationMS(&m.Waits.TotalBlockedMS),
+		)
+		lines = appendWrappedSection(lines, "Ожидания:", waitSummary, width, "", secret)
+	}
 	if len(d.Reviews) > 0 {
 		rv := d.Reviews[len(d.Reviews)-1]
 		if rv.State != domain.RequestReviewPending && rv.State != domain.RequestReviewRunning {

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.9.4](https://github.com/lllypuk/artel/releases/tag/v0.9.4) - 2027-01-02
+
+### Fixed
+
+- **Complete `task_result_v1` review/check metrics, flow pause/candidate visibility, and explicit ACP vs event block separation (no SQLite schema bump; remains schema v52):**
+  - **Per-card reviews & acceptance runs in `stats reviews` and `stats flow`:** included `card_reviews` (with optional `card_id`, `result_version`, and persisted per-round `revmux` telemetry on `CardReview` — reporting `unknown` without synthesizing durations for pre-existing, active, or restart-interrupted rounds) and `card_acceptance_runs` across `RequestReviewsMetrics`, `ProjectFlowMetrics`, and `RequestMetrics`/`ProjectMetrics`. Overlapping concurrent card reviews merge into disjoint `during_review` ACP intervals listing all participating `review_ids` (never halting sibling cards on a `pending` review and never double-counting overlapping review runs in `review_run_wait_ms`); internal acceptance check runs report in `acceptance_checks_wait_ms` and `check_wait_ms` without contaminating `external_checks_wait_ms`, while keeping independent sibling cards isolated in `live.queued` and `live.blocked`.
+  - **Flow visibility for review pauses, repeat-stops, and ready candidates (`stats flow`):** surfaced active `card_review_repeat_stops` (`review_repeat_stop`), active `review_pauses` (`review_paused` / `review_local_rework`, never projecting current mutable pause rows backward before `updated_at`), and cutoff-safe active `review_candidate_ready` targets (`review_candidate_ready`) in `wait_reasons`, `required_action`, `review_candidates[]` (supporting multiple waiting cards simultaneously), and `snapshot_id` fingerprinting.
+  - **Explicit ACP vs event-sourced block waits (`stats request`, `stats project`, CLI & TUI):** added `event_blocked_ms` (review/check `work_blocked` event waits) and deduplicated `total_blocked_ms` (`union(blocked_ms, event_blocked_ms)`) on `WaitMetric` in both `RequestMetricsReport` and `ProjectMetricsReport` (`per_request_totals` and `wall_clock`) while strictly preserving `blocked_ms` (ACP turn blocks) and `combined_human_wait_ms` (`union(decisions, acp_blocks)`). Updated `artelctl stats request --format text` (`acp_blocked_ms`, `event_blocked_ms`, `total_blocked_ms`) and TUI `ViewRequest` (`Ожидания: ... Блок ACP ... Событ. блок (ревью/проверки) ... Всего блок`) to separate them clearly.
+
 ## [0.9.3](https://github.com/lllypuk/artel/releases/tag/v0.9.3) - 2027-01-02
 
 ### Added

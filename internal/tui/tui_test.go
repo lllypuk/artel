@@ -481,6 +481,35 @@ func TestViewRequestOwnerQuestionWithQueuedCard(t *testing.T) {
 	}
 }
 
+func TestViewRequestShowsSeparateACPAndEventBlockedWaits(t *testing.T) {
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	s := NewState("test")
+	d := RequestDetail{
+		RequestID: "r1",
+		Loaded:    true,
+		Metrics: &store.RequestMetricsReport{
+			RequestID: "r1",
+			ProjectID: "p1",
+			Flow:      store.RequestFlow{State: "in_progress"},
+			Window:    store.MetricsWindow{AsOf: now.Format(time.RFC3339)},
+			Waits: store.WaitMetric{
+				OwnerDecisionWaitMS: 30000,
+				BlockedMS:           0,
+				EventBlockedMS:      120000,
+				TotalBlockedMS:      120000,
+				CombinedHumanWaitMS: 30000,
+			},
+		},
+	}
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequest, Request: &d})
+	frame := strings.Join(RenderPlainLines(s, 120, 34, now), "\n")
+	for _, want := range []string{"Ожидания:", "Блок ACP: 0с", "Событ. блок (ревью/проверки): 2м 00с", "Всего блок: 2м 00с"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("expected %q in ViewRequest waits breakdown:\n%s", want, frame)
+		}
+	}
+}
+
 // A revmux block can supersede an older ACP block in Overview while the
 // request statistics still carry that ACP timestamp or have no block entry.
 func TestViewRequestReviewBlockSupersedesACP(t *testing.T) {
