@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.9.5](https://github.com/lllypuk/artel/releases/tag/v0.9.5) - 2027-01-02
+
+### Fixed
+
+- **`task_result_v1` external closure against exhausted card review limit (`LM-CLOSE-109`):**
+  - Updated `PUT /acp/v1/requests/{request}/close-external` (`confirmExternalClosureReviewLimitTx`) so `task_result_v1` requests validate `--expected-review-id` against `card_reviews` and the card's effective review budget (including `card_review_grants` and budget-consuming `candidate_review` tech-ops), rather than reading `request_reviews`.
+  - Preserved strict refusal (`HTTP 409`) on active/queued/blocked ACP work, active reviews/checks/tech-ops/research, active or unresolved `card_deliveries`, active `card_review_repeat_stops`, open owner decisions, unexhausted card review budgets, passed latest rounds, already-accepted target cards, stale/foreign review IDs, and unfinished or unpublished sibling cards (`cardDeliverySatisfiedForClose`), without rewriting `failed` rounds to `passed`, auto-confirming flow delivery, or changing `review_flow_v1` semantics.
+  - Cleared `card_review_pauses` alongside `request_review_pauses` and `card_review_repeat_stops` in `clearRequestReviewPauseTx` on request closure/rejection.
+
 ## [0.9.4](https://github.com/lllypuk/artel/releases/tag/v0.9.4) - 2027-01-02
 
 ### Fixed

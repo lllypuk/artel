@@ -71,11 +71,20 @@ func clearRequestReviewPauseTx(ctx context.Context, tx *sql.Tx, requestID string
 	if err := clearCardReviewRepeatStopsForRequestTx(ctx, tx, requestID, "system", "request closed or rejected"); err != nil {
 		return err
 	}
-	hasTbl, err := hasTable(ctx, tx, "request_review_pauses")
-	if err != nil || !hasTbl {
+	hasReqTbl, err := hasTable(ctx, tx, "request_review_pauses")
+	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "DELETE FROM request_review_pauses WHERE request_id=?", requestID)
+	if hasReqTbl {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM request_review_pauses WHERE request_id=?", requestID); err != nil {
+			return err
+		}
+	}
+	hasCardTbl, err := hasTable(ctx, tx, "card_review_pauses")
+	if err != nil || !hasCardTbl {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "DELETE FROM card_review_pauses WHERE request_id=?", requestID)
 	return err
 }
 

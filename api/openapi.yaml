@@ -538,11 +538,15 @@ paths:
         Owner-only closure of an in-progress request with a recorded external completion against
         either (1) a current blocked assignment (block_event_id) or (2) an exhausted, unblocked,
         idle mandatory review limit (expected_review_id matching the latest non-passed review round
-        with zero active, blocked, or pending scheduled work and zero open owner decisions).
+        with zero active, blocked, or pending scheduled work and zero open owner decisions; on
+        task_result_v1, expected_review_id pins the latest non-passed card_reviews round of the
+        remaining unaccepted Git card whose per-card budget including grants and consumed
+        candidate_review rounds is exhausted, with zero active repeat-stops, zero active or
+        unresolved card deliveries, and every sibling card satisfied for close).
         Specify exactly one of block_event_id or expected_review_id alongside the confirmed revision.
         An archived project, conflicting state, active ACP, pending or running review, active
-        acceptance checks, active tech-ops, or active plan research (including queued attempts)
-        returns 409 for a new closure.
+        acceptance checks, active card deliveries, active tech-ops, or active plan research
+        (including queued attempts) returns 409 for a new closure.
         The request becomes closed_external with a null result and its history remains readable.
         Surrounding whitespace is trimmed from the reason. When cancel_flow is true, the linked
         open flow unit on the latest attempt is atomically cancelled in the same transaction using

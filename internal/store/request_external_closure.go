@@ -248,6 +248,7 @@ func confirmNoActiveCardReviewsOrChecksTx(ctx context.Context, tx *sql.Tx, reque
 	}{
 		{"card_reviews", `SELECT EXISTS(SELECT 1 FROM card_reviews WHERE request_id=? AND state IN ('pending','running'))`, "request has active ACP work or a pending or running review"},
 		{"card_acceptance_runs", `SELECT EXISTS(SELECT 1 FROM card_acceptance_runs WHERE request_id=? AND state IN ('queued','running') AND superseded_by='')`, "request has active acceptance checks"},
+		{"card_deliveries", `SELECT EXISTS(SELECT 1 FROM card_deliveries WHERE request_id=? AND state='in_progress')`, "request has an active card delivery in progress"},
 	} {
 		exists, err := hasTable(ctx, tx, check.table)
 		if err != nil {
@@ -370,6 +371,9 @@ func (t *requestTx) confirmExternalClosureReviewLimitTx(expectedReviewID string,
 	if !required {
 		return domain.Conflict("revmux review is not enabled for this request")
 	}
+	if t.request.UsesTaskResult() {
+		return t.confirmTaskResultExternalClosureReviewLimitTx(expectedReviewID, policy)
+	}
 	history, err := t.loadRequestReviews()
 	if err != nil {
 		return err
@@ -398,6 +402,112 @@ func (t *requestTx) confirmExternalClosureReviewLimitTx(expectedReviewID string,
 		return domain.Conflict("review round budget is not exhausted")
 	}
 	return nil
+}
+
+func lookupCardIDForCardReviewTx(ctx context.Context, tx *sql.Tx, requestID, reviewID string) (string, bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "card_reviews")
+	if err != nil || !hasTbl {
+		return "", false, err
+	}
+	var cardID string
+	err = tx.QueryRowContext(ctx, `SELECT card_id FROM card_reviews WHERE request_id=? AND id=? LIMIT 1`, requestID, reviewID).Scan(&cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return cardID, true, nil
+}
+
+func confirmNoUnknownCardDeliveriesTx(ctx context.Context, tx *sql.Tx, requestID string) error {
+	hasTbl, err := hasTable(ctx, tx, "card_deliveries")
+	if err != nil || !hasTbl {
+		return err
+	}
+	var unknown bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM card_deliveries WHERE request_id=? AND state IN ('in_progress','unknown'))`, requestID).Scan(&unknown); err != nil {
+		return err
+	}
+	if unknown {
+		return domain.Conflict("request has an active or unresolved card delivery")
+	}
+	return nil
+}
+
+func (t *requestTx) confirmTaskResultSiblingsClosedForExternalClosureTx(targetCardID string) error {
+	cards, err := loadAllRequestCardsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	states, err := loadCardResultStatesByRequestTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	for _, c := range cards {
+		if c.ID == targetCardID {
+			continue
+		}
+		st, hasSt := states[c.ID]
+		if !cardDeliverySatisfiedForClose(c, st, hasSt) {
+			return domain.Conflict("request has unfinished sibling cards")
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) confirmTaskResultExternalClosureReviewLimitTx(expectedReviewID string, policy *ReviewPolicy) error {
+	activeStops, err := loadActiveRepeatStopReviewRefsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if len(activeStops) > 0 {
+		return domain.Conflict("request has an active card review repeat stop; clear repeat-stop or close with block_event_id")
+	}
+	if err := confirmNoUnknownCardDeliveriesTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	}
+	cardID, found, err := lookupCardIDForCardReviewTx(t.ctx, t.tx, t.RequestID, expectedReviewID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return domain.Conflict("expected_review_id does not match latest review round")
+	}
+	targetCard, err := t.card(cardID)
+	if err != nil {
+		return err
+	}
+	if targetCard.Spec.EffectiveDeliverableKind() != domain.DeliverableKindGit {
+		return domain.Conflict("revmux review is not enabled for this card")
+	}
+	if err := t.rejectAlreadyAcceptedCardReviewTx(targetCard); err != nil {
+		return err
+	}
+	history, err := loadCardReviewsTx(t.ctx, t.tx, t.RequestID, cardID)
+	if err != nil {
+		return err
+	}
+	if len(history) == 0 || history[len(history)-1].ID != expectedReviewID {
+		return domain.Conflict("expected_review_id does not match latest review round")
+	}
+	if history[len(history)-1].State == domain.RequestReviewPassed {
+		return domain.Conflict("latest review round passed; close normally instead of review-limit close-external")
+	}
+	candRounds, err := countCardConsumedCandidateReviewRoundsTx(t.ctx, t.tx, t.RequestID, cardID)
+	if err != nil {
+		return err
+	}
+	grantedExtra, err := countCardReviewGrantRoundsTx(t.ctx, t.tx, cardID)
+	if err != nil {
+		return err
+	}
+	baseMax := resolveCardBudgetBaseMaxRoundsTx(history, policy, grantedExtra)
+	effectiveMax := min(baseMax+grantedExtra, domain.MaxEffectiveReviewMaxRounds)
+	if len(history)+candRounds < effectiveMax {
+		return domain.Conflict("review round budget is not exhausted")
+	}
+	return t.confirmTaskResultSiblingsClosedForExternalClosureTx(cardID)
 }
 
 func loadFlowUnitByRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (domain.FlowUnit, bool, error) {
