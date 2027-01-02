@@ -49,9 +49,10 @@ func seedRepeatStoppedCardReviewForAPIContract(t *testing.T, f *workAPI, projID,
 		t.Fatalf("claim r1: %+v err=%v", w1, err)
 	}
 	exitOne := 1
+	const groundedAPIBody = "Criterion: tenant_authz_enforced\nMechanism: pre_write_tenant_guard\nEffect: cross_tenant_write_allowed\nControl: reject foreign tenant write\nCounterexample: tenant B wrote tenant A\n"
 	if _, err := f.store.FinishCardReview(ctx, w1.Review, store.ReviewFinish{
 		State: domain.RequestReviewFailed, ExitCode: &exitOne, GatePassed: false, GatingCount: 1,
-		Findings: []domain.RequestReviewFinding{{ID: "f1", File: "a.txt", Line: 1, Severity: "major", Title: "Missing tenant authz guard"}},
+		Findings: []domain.RequestReviewFinding{{ID: "f1", File: "a.txt", Line: 1, Severity: "major", Title: "Missing tenant authz guard", Body: groundedAPIBody}},
 		Diagnostic: &domain.RequestReviewDiagnostic{
 			Category: domain.RequestReviewDiagnosticCodeFindings, Stage: "gate", ReasonCode: "gating_findings", NextStep: "rework_and_new_revision",
 		},
@@ -60,6 +61,13 @@ func seedRepeatStoppedCardReviewForAPIContract(t *testing.T, f *workAPI, projID,
 	}
 	card = workDecode[domain.RequestCard](t, f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
 		"state": "review", "expected_version": card.Version, "review_action": "rework", "reason": "fix f1",
+		"cause_link": map[string]any{
+			"prior_review_id":  w1.Review.Review.ID,
+			"prior_finding_id": "f1",
+			"criterion":        "tenant_authz_enforced",
+			"mechanism":        "pre_write_tenant_guard",
+			"effect":           "cross_tenant_write_allowed",
+		},
 	}, http.StatusOK))
 	sha2 := commitAPIWorktreeFile(t, cardWS.WorktreePath, "a.txt", "v2\n", "v2")
 	f.call(dev, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
@@ -73,8 +81,11 @@ func seedRepeatStoppedCardReviewForAPIContract(t *testing.T, f *workAPI, projID,
 		t.Fatalf("claim r2: %+v err=%v", w2, err)
 	}
 	rv2, err := f.store.FinishCardReview(ctx, w2.Review, store.ReviewFinish{
-		State: domain.RequestReviewFailed, ExitCode: &exitOne, GatePassed: false, GatingCount: 1,
-		Findings: []domain.RequestReviewFinding{{ID: "f2", File: "a.txt", Line: 2, Severity: "major", Title: "Missing tenant authz guard"}},
+		State: domain.RequestReviewFailed, ExitCode: &exitOne, GatePassed: false, GatingCount: 2,
+		Findings: []domain.RequestReviewFinding{
+			{ID: "f2a", File: "b.txt", Line: 2, Severity: "major", Title: "Reworded tenant guard bypass", Body: groundedAPIBody},
+			{ID: "f2b", File: "c.txt", Line: 9, Severity: "major", Title: "Duplicate write path allows foreign tenant", Body: groundedAPIBody},
+		},
 		Diagnostic: &domain.RequestReviewDiagnostic{
 			Category: domain.RequestReviewDiagnosticCodeFindings, Stage: "gate", ReasonCode: "gating_findings", NextStep: "rework_and_new_revision",
 		},
@@ -203,6 +214,7 @@ func TestAPIRepeatStopClearAndReviewPolicyHTTPContract(t *testing.T) {
 		"expected_review_id":      uuid.NewV4().String(),
 		"expected_result_version": 1,
 		"expected_block_event_id": uuid.NewV4().String(),
+		"strategy":                domain.RepeatClearStrategyReworkNewApproach,
 		"reason":                  "test clear",
 	}
 	f.call(coord, http.MethodPost, clearPath, uuid.NewV4().String(), bogusPayload, http.StatusForbidden)
@@ -216,22 +228,33 @@ func TestAPIRepeatStopClearAndReviewPolicyHTTPContract(t *testing.T) {
 	if rv2.Diagnostic == nil || rv2.Diagnostic.ReasonCode != "repeat_cause_stopped" || rv2.Diagnostic.NextStep != "owner_review_repeat_stop" {
 		t.Fatalf("unexpected stopped review diagnostic: %+v", rv2.Diagnostic)
 	}
-	if budget.RepeatStop == nil {
-		t.Fatalf("expected active RepeatStop in budget: %+v", budget)
+	if budget.RepeatStop == nil || budget.RepeatStop.PriorHeadRevision == "" || budget.RepeatStop.RemainingRoundsAtStop != 3 || !budget.RepeatStop.BudgetRemainingAtStop {
+		t.Fatalf("expected active enriched RepeatStop in budget: %+v", budget)
 	}
-	// GET card reviews validates repeat_cause_stopped + owner_review_repeat_stop + contract_boundary against OpenAPI 3.0.3!
+	// GET card reviews validates repeat_cause_stopped + owner_review_repeat_stop + cause_groups + contract_boundary against OpenAPI 3.0.3!
 	f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+created.ID+"/cards/"+card.ID+"/reviews", "", nil, http.StatusOK)
+
+	// Missing strategy on new clear must fail with HTTP 400.
+	f.call(f.owner, http.MethodPost, clearPath, uuid.NewV4().String(), map[string]any{
+		"expected_stop_id":        budget.RepeatStop.StopID,
+		"expected_review_id":      rv2.ID,
+		"expected_result_version": 2,
+		"expected_block_event_id": budget.RepeatStop.BlockEventID,
+		"reason":                  "missing strategy",
+	}, http.StatusBadRequest)
 
 	clearRes := workDecode[domain.CardReviewRepeatClearResult](t, f.call(f.owner, http.MethodPost, clearPath, uuid.NewV4().String(), map[string]any{
 		"expected_stop_id":        budget.RepeatStop.StopID,
 		"expected_review_id":      rv2.ID,
 		"expected_result_version": 2,
 		"expected_block_event_id": budget.RepeatStop.BlockEventID,
-		"reason":                  "Owner cleared stop via HTTP API",
+		"strategy":                domain.RepeatClearStrategyNarrowToManualFallback,
+		"reason":                  "Owner narrowed automation strictly to declared manual_fallback via HTTP API",
 	}, http.StatusOK))
-	if !clearRes.Cleared || slices.Contains(clearRes.Budget.AvailableActions, "request_review") ||
+	if !clearRes.Cleared || clearRes.Stop.ClearStrategy != domain.RepeatClearStrategyNarrowToManualFallback ||
+		slices.Contains(clearRes.Budget.AvailableActions, "request_review") ||
 		!slices.Contains(clearRes.Budget.AvailableActions, "rework_and_resubmit_new_revision") {
-		t.Fatalf("unexpected post-clear HTTP budget actions: %+v", clearRes.Budget)
+		t.Fatalf("unexpected post-clear HTTP budget actions: %+v", clearRes)
 	}
 }
 
@@ -255,8 +278,14 @@ func runAPIFailedCandidateReviewOp(t *testing.T, f *workAPI, projID, reqID strin
 	fin, err := f.store.FinishTechOp(ctx, w.TechOp.Op.ID, w.TechOp.Op.Claim, store.TechOpFinish{
 		Status: domain.TechOpStatusFailed, BudgetConsumed: true, ErrorCode: "review_failed",
 		Summary: "gating findings", GatingCount: gating, FindingsTruncated: truncated,
-		Findings: []domain.TechOpFinding{{Severity: "major", File: "a.txt", Line: 2, Title: "Missing tenant authz guard", Message: "observed"}},
-		Policy:   store.TechOpPolicy{MaxReviewRounds: 5},
+		Findings: []domain.TechOpFinding{{
+			FindingID: "cand-f-" + sha[:6],
+			Severity:  "major", File: "a.txt", Line: 2,
+			Title:   "Missing tenant authz guard",
+			Body:    "Criterion: tenant_authz_enforced\nMechanism: pre_write_tenant_guard\nEffect: cross_tenant_write_allowed\n",
+			Message: "observed",
+		}},
+		Policy: store.TechOpPolicy{MaxReviewRounds: 5},
 	})
 	if err != nil {
 		t.Fatal(err)

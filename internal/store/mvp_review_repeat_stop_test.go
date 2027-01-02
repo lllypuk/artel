@@ -33,6 +33,17 @@ func createStartedTaskResultRequestWithPolicy(t *testing.T, s *Store, projectID,
 	return req
 }
 
+func testGroundedBodyForTitle(title string) string {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return "Observed defect without structured cause."
+	}
+	if strings.Contains(strings.ToLower(t), "tenant authz") {
+		return "Criterion: tenant_authz_enforced\nMechanism: pre_mutation_tenant_guard\nEffect: cross_tenant_mutation_allowed\nControl: reject foreign tenant\nCounterexample: tenant B mutated tenant A\n"
+	}
+	return "Criterion: " + t + "\nMechanism: rule_" + t + "\nEffect: violated_" + t + "\n"
+}
+
 func runOneFailedCardReview(t *testing.T, s *Store, projID, reqID, cardID, rev, findingID, file, title string, maxRounds int) domain.CardReview {
 	t.Helper()
 	mustRequestCardReview(t, s, reqID, cardID, rev, "verify "+rev[:8], maxRounds)
@@ -49,7 +60,7 @@ func runOneFailedCardReview(t *testing.T, s *Store, projID, reqID, cardID, rev, 
 			Line:     12,
 			Severity: "major",
 			Title:    title,
-			Body:     "Observed violation of rights check.",
+			Body:     testGroundedBodyForTitle(title),
 			Verdict:  "confirmed",
 			Sources:  []string{"reviewer"},
 			Lenses:   []string{"bugs"},
@@ -246,20 +257,25 @@ func clearAndResumeRepeatStop(t *testing.T, s *Store, projID, reqID string, card
 	ctx := t.Context()
 	// Coordinator cannot clear repeat-stop (owner-only).
 	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "card-review-repeat-clear", Actor: domain.Coordinator, RequestID: reqID, CardID: cardA.ID}, uuid.NewV4().String(), RequestInput{
-		ExpectedStopID: stop.StopID, ExpectedReviewID: rv2.ID, ExpectedResultVersion: 2, ExpectedBlockEventID: stop.BlockEventID, Reason: "coord attempt",
+		ExpectedStopID: stop.StopID, ExpectedReviewID: rv2.ID, ExpectedResultVersion: 2, ExpectedBlockEventID: stop.BlockEventID, Strategy: domain.RepeatClearStrategyReworkNewApproach, Reason: "coord attempt",
 	}); err == nil {
 		t.Fatal("coordinator must not be allowed to clear repeat stop")
 	}
 	// Wrong CAS fields must fail.
 	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "card-review-repeat-clear", Actor: domain.RequestOwner, RequestID: reqID, CardID: cardA.ID}, uuid.NewV4().String(), RequestInput{
-		ExpectedStopID: uuid.NewV4().String(), ExpectedReviewID: rv2.ID, ExpectedResultVersion: 2, ExpectedBlockEventID: stop.BlockEventID, Reason: "wrong stop",
+		ExpectedStopID: uuid.NewV4().String(), ExpectedReviewID: rv2.ID, ExpectedResultVersion: 2, ExpectedBlockEventID: stop.BlockEventID, Strategy: domain.RepeatClearStrategyReworkNewApproach, Reason: "wrong stop",
 	}); err == nil {
 		t.Fatal("wrong expected_stop_id must fail")
 	}
 	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "card-review-repeat-clear", Actor: domain.RequestOwner, RequestID: reqID, CardID: cardA.ID}, uuid.NewV4().String(), RequestInput{
-		ExpectedStopID: stop.StopID, ExpectedReviewID: rv2.ID, ExpectedResultVersion: 2, Reason: "missing block event id",
+		ExpectedStopID: stop.StopID, ExpectedReviewID: rv2.ID, ExpectedResultVersion: 2, Strategy: domain.RepeatClearStrategyReworkNewApproach, Reason: "missing block event id",
 	}); err == nil {
 		t.Fatal("missing expected_block_event_id must fail while block active")
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "card-review-repeat-clear", Actor: domain.RequestOwner, RequestID: reqID, CardID: cardA.ID}, uuid.NewV4().String(), RequestInput{
+		ExpectedStopID: stop.StopID, ExpectedReviewID: rv2.ID, ExpectedResultVersion: 2, ExpectedBlockEventID: stop.BlockEventID, Reason: "missing strategy",
+	}); err == nil {
+		t.Fatal("missing strategy must fail on new clear")
 	}
 
 	// Valid owner clear with idempotency key.
@@ -269,6 +285,7 @@ func clearAndResumeRepeatStop(t *testing.T, s *Store, projID, reqID string, card
 		ExpectedReviewID:      rv2.ID,
 		ExpectedResultVersion: 2,
 		ExpectedBlockEventID:  stop.BlockEventID,
+		Strategy:              domain.RepeatClearStrategyReworkNewApproach,
 		Reason:                "Owner narrowed authz rule; proceed with rework on v3",
 	}
 	res1, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "card-review-repeat-clear", Actor: domain.RequestOwner, RequestID: reqID, CardID: cardA.ID}, clearKey, clearIn, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}})
@@ -356,7 +373,7 @@ func TestMVPRepeatStopNotTriggeredForDistinctCausesStrictModeOrExhaustedBudget(t
 		t.Fatalf("strict mode must NOT trigger repeat-stop: %+v", b)
 	}
 
-	// Case 3: MVP with max_rounds=2 hitting 2/2 -> preserves existing budget exhaustion flow (no RepeatStop shadow).
+	// Case 3: MVP with max_rounds=2 hitting 2/2 with DISTINCT causes -> pure budget exhaustion (no RepeatStop).
 	projCap := mustCreateRevmuxProject(t, s, "mvp-neg-cap2")
 	reqCap2 := createStartedTaskResultRequestWithPolicy(t, s, projCap.ID, "MVP cap 2", domain.RequestReviewPolicyMVP)
 	cCap := mustAddTaskResultCard(t, s, reqCap2.ID, "Cap2 Card", nil, nil)
@@ -366,10 +383,10 @@ func TestMVPRepeatStopNotTriggeredForDistinctCausesStrictModeOrExhaustedBudget(t
 	runOneFailedCardReview(t, s, projCap.ID, reqCap2.ID, cCap.ID, sha1, "fc1", "internal/a.go", "Missing tenant authz guard on write", 2)
 	cCap = mustMoveTaskResultCard(t, s, reqCap2.ID, domain.Coordinator, cCap.ID, RequestInput{State: "review", ExpectedVersion: cCap.Version, ReviewAction: domain.CardReviewActionRework, Reason: "fix fc1"})
 	cCap = mustMoveTaskResultCard(t, s, reqCap2.ID, cCap.ID, cCap.ID, RequestInput{State: "review", ExpectedVersion: cCap.Version, ReviewAction: domain.CardReviewActionResubmit, Revision: sha2, Evidence: "v2"})
-	runOneFailedCardReview(t, s, projCap.ID, reqCap2.ID, cCap.ID, sha2, "fc2", "internal/a.go", "Missing tenant authz guard on write", 2)
+	runOneFailedCardReview(t, s, projCap.ID, reqCap2.ID, cCap.ID, sha2, "fc2", "internal/b.go", "SQL transaction leaks open rows cursor", 2)
 	bCap := mustReadCardReviewBudget(t, s, reqCap2.ID, cCap.ID, 2)
 	if !bCap.Exhausted || bCap.RepeatStop != nil || bCap.CurrentReviewBlockEventID == "" {
-		t.Fatalf("2/2 exhaustion must keep existing budget exhaustion flow (no RepeatStop): %+v", bCap)
+		t.Fatalf("2/2 distinct-cause exhaustion must keep pure budget exhaustion flow (no RepeatStop): %+v", bCap)
 	}
 }
 
@@ -443,6 +460,7 @@ func runOneFailedCandidateReviewOp(t *testing.T, s *Store, projID, reqID string,
 			File:     file,
 			Line:     12,
 			Title:    title,
+			Body:     testGroundedBodyForTitle(title),
 			Message:  title + ": concrete defect",
 		}},
 		Policy: TechOpPolicy{MaxReviewRounds: maxRounds},
@@ -494,6 +512,7 @@ func assertCandidateRepeatStopOwnerClear(t *testing.T, s *Store, projID, reqID s
 		ExpectedReviewID:      op2ID,
 		ExpectedResultVersion: 2,
 		ExpectedBlockEventID:  stop.BlockEventID,
+		Strategy:              domain.RepeatClearStrategyReworkNewApproach,
 		Reason:                "Owner clarified authz scope; submit v3",
 	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}})
 	if err != nil {
@@ -605,8 +624,8 @@ func assertCandidateStopNotificationAndReactionContext(t *testing.T, s *Store, r
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revCtx == nil || revCtx.CardID != cardID || revCtx.RoundLimitReached || cause == domain.BlockCauseReviewRoundLimitFailed {
-		t.Fatalf("2/5 repeat-stop must NOT be misclassified as round limit exhausted: ctx=%+v cause=%q", revCtx, cause)
+	if revCtx == nil || revCtx.CardID != cardID || revCtx.RoundLimitReached || cause != domain.BlockCauseReviewRepeatStopped || !revCtx.RepeatStopActive || revCtx.RemainingRounds != 3 || !revCtx.BudgetRemaining {
+		t.Fatalf("2/5 repeat-stop must classify as review_repeat_stopped with remaining=3: ctx=%+v cause=%q", revCtx, cause)
 	}
 }
 
@@ -659,8 +678,13 @@ func TestCandidateReviewRepeatStopCoordinatorModeNotificationsAndPriorContract(t
 	}
 	if _, err := s.FinishTechOp(ctx, claimed2.Op.ID, claimed2.Op.Claim, TechOpFinish{
 		Status: domain.TechOpStatusFailed, BudgetConsumed: true, ErrorCode: "review_failed", Summary: "1 gating finding",
-		Findings: []domain.TechOpFinding{{Severity: "major", File: "internal/auth.go", Line: 88, Title: "Missing tenant authz check on delete (line 88)", Message: "still missing"}},
-		Policy:   TechOpPolicy{MaxReviewRounds: 5},
+		Findings: []domain.TechOpFinding{{
+			Severity: "major", File: "internal/auth.go", Line: 88,
+			Title:   "Missing tenant authz check on delete (line 88)",
+			Body:    testGroundedBodyForTitle("Missing tenant authz check on delete"),
+			Message: "still missing",
+		}},
+		Policy: TechOpPolicy{MaxReviewRounds: 5},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +710,7 @@ func assertOptionalReviewPostClearAndResubmit(t *testing.T, s *Store, reqID stri
 	t.Helper()
 	ctx := t.Context()
 	clearRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "card-review-repeat-clear", Actor: domain.RequestOwner, RequestID: reqID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{
-		ExpectedStopID: stop.StopID, ExpectedReviewID: op2ID, ExpectedResultVersion: 2, ExpectedBlockEventID: stop.BlockEventID, Reason: "owner cleared",
+		ExpectedStopID: stop.StopID, ExpectedReviewID: op2ID, ExpectedResultVersion: 2, ExpectedBlockEventID: stop.BlockEventID, Strategy: domain.RepeatClearStrategyReworkNewApproach, Reason: "owner cleared",
 	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}})
 	if err != nil {
 		t.Fatalf("clear stop under coordinator mode failed: %v", err)

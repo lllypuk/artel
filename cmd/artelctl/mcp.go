@@ -970,7 +970,32 @@ func buildMCPMoveBody(args map[string]json.RawMessage) (map[string]any, error) {
 	} else if ok {
 		body["artifact_media_type"] = mt
 	}
+	if link, ok, err := parseMCPMoveCauseLink(args); err != nil {
+		return nil, err
+	} else if ok {
+		body["cause_link"] = link
+	}
 	return body, nil
+}
+
+func parseMCPMoveCauseLink(args map[string]json.RawMessage) (*domain.CardReworkCauseLink, bool, error) {
+	raw, ok := args["cause_link"]
+	if !ok {
+		return nil, false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, false, errors.New("cause_link must not be null")
+	}
+	var link domain.CardReworkCauseLink
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&link); err != nil || dec.Decode(new(any)) != io.EOF {
+		return nil, false, errors.New("cause_link must be a valid cause link object")
+	}
+	if err := link.Validate(); err != nil {
+		return nil, false, err
+	}
+	return &link, true, nil
 }
 
 func buildMCPSubmitCandidateBody(args map[string]json.RawMessage) (map[string]any, error) {
@@ -1479,9 +1504,22 @@ var mcpToolCatalog = []mcpToolSpec{
 			"evidence":            mcpStrProp("Verification evidence recorded on immutable task_result_v1 CardResult (required when submitting deliverable_kind=artifact cards; optional for git cards)"),
 			"artifact_content":    mcpStrProp("UTF-8 deliverable content for deliverable_kind=artifact task_result_v1 cards (max 192 KiB)"),
 			"artifact_media_type": mcpStrProp("Optional media type for artifact_content (defaults to text/markdown)"),
-			"idempotency_key":     mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
+			"cause_link": map[string]any{
+				"type":                 "object",
+				"description":          "Optional coordinator-only prior-evidence link on task_result_v1 rework binding this rework to a specific gating finding in the card's latest verified failed review round.",
+				"additionalProperties": false,
+				"required":             []string{"prior_review_id", "prior_finding_id", "criterion", "mechanism"},
+				"properties": map[string]any{
+					"prior_review_id":  mcpStrProp("Canonical UUID of the card's latest verified failed review round"),
+					"prior_finding_id": mcpStrProp("Unique gating finding ID from prior_review_id"),
+					"criterion":        mcpStrProp("Concrete violated acceptance criterion identifier"),
+					"mechanism":        mcpStrProp("Concrete violated rule or processing mechanism"),
+					"effect":           mcpStrProp("Optional concrete observable invariant violation"),
+				},
+			},
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
 		}, "card", "state", "expected_version"),
-		AllowedArgs: mcpAllowed("card", "state", "expected_version", "reason", "revision", "review_action", "evidence", "artifact_content", "artifact_media_type", "idempotency_key"),
+		AllowedArgs: mcpAllowed("card", "state", "expected_version", "reason", "revision", "review_action", "evidence", "artifact_content", "artifact_media_type", "cause_link", "idempotency_key"),
 	},
 	{
 		Name:        "artel_submit_candidate",

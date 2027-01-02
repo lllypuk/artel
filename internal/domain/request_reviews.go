@@ -58,6 +58,12 @@ type RequestReviewFinding struct {
 	EvidenceMode       string   `json:"evidence_mode,omitempty"`
 	CauseKey           string   `json:"cause_key,omitempty"`
 	FingerprintVersion string   `json:"fingerprint_version,omitempty"`
+	ProofBasis         string   `json:"proof_basis,omitempty"`
+	Criterion          string   `json:"criterion,omitempty"`
+	Mechanism          string   `json:"mechanism,omitempty"`
+	Effect             string   `json:"effect,omitempty"`
+	ControlCase        string   `json:"control_case,omitempty"`
+	Counterexample     string   `json:"counterexample,omitempty"`
 	Lineage            string   `json:"lineage,omitempty"`
 	PriorReviewID      string   `json:"prior_review_id,omitempty"`
 	PriorFindingID     string   `json:"prior_finding_id,omitempty"`
@@ -135,6 +141,8 @@ type RequestReview struct {
 	GatingCount       int                         `json:"gating_count"`
 	Sources           *RequestReviewSources       `json:"sources,omitempty"`
 	Findings          []RequestReviewFinding      `json:"findings"`
+	CauseGroups       []CardReviewCauseGroup      `json:"cause_groups,omitempty"`
+	UncertainLinks    []CardReviewUncertainLink   `json:"uncertain_links,omitempty"`
 	OpenQuestions     []RequestReviewOpenQuestion `json:"open_questions,omitempty"`
 	FindingsTruncated bool                        `json:"findings_truncated,omitempty"`
 	ContractBoundary  *ReviewContractBoundary     `json:"contract_boundary,omitempty"`

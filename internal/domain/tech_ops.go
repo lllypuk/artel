@@ -49,12 +49,19 @@ const (
 
 // TechOpFinding is one bounded structured finding produced by a candidate check
 // or candidate review operation and returned to the developer on auto-rework.
+// Optional FindingID/Body/Reason/Sources/Lenses preserve native revmux finding
+// identity and structured cause evidence across candidate_review -> card_review.
 type TechOpFinding struct {
-	Severity string `json:"severity,omitempty"`
-	File     string `json:"file,omitempty"`
-	Line     int    `json:"line,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Message  string `json:"message"`
+	FindingID string   `json:"finding_id,omitempty"`
+	Severity  string   `json:"severity,omitempty"`
+	File      string   `json:"file,omitempty"`
+	Line      int      `json:"line,omitempty"`
+	Title     string   `json:"title,omitempty"`
+	Body      string   `json:"body,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	Sources   []string `json:"sources,omitempty"`
+	Lenses    []string `json:"lenses,omitempty"`
+	Message   string   `json:"message"`
 }
 
 // RequestTechOp is a durable record of one iterative candidate_check or

@@ -1122,6 +1122,9 @@ func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *d
 	case domain.RequestReviewPassed:
 		return wakeCoordinatorForCardReviewTx(ctx, tx, rv.RequestID)
 	case domain.RequestReviewFailed:
+		if req.UsesMVPReviewPolicy() && repeatMatch != nil {
+			return stopCardReviewForRepeatCauseTx(ctx, tx, clients, rv, repeatMatch, effectiveRound, effectiveMax, now)
+		}
 		if effectiveRound >= effectiveMax {
 			if diag != nil {
 				diag.NextStep = "review_round_limit_reached"
@@ -1129,9 +1132,6 @@ func applyCardReviewOutcomeEffectsTx(ctx context.Context, tx *sql.Tx, clients *d
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached with %d gating finding(s)", effectiveMax, rv.GatingCount)
 			_, err := stopCardReviewRoundTx(ctx, tx, clients, rv, now, fmt.Sprintf("Card %s review round %d (%s) stopped: %s.", rv.CardID, rv.Round, rv.ID, rv.StopReason), domain.RequestReviewFailed)
 			return err
-		}
-		if req.UsesMVPReviewPolicy() && repeatMatch != nil {
-			return stopCardReviewForRepeatCauseTx(ctx, tx, clients, rv, repeatMatch, now)
 		}
 		return wakeCoordinatorForCardReviewTx(ctx, tx, rv.RequestID)
 	case domain.RequestReviewDegraded:
@@ -1277,7 +1277,11 @@ func annotateFinishedCardReviewTx(ctx context.Context, tx *sql.Tx, rv *domain.Ca
 	if err != nil {
 		return domain.Request{}, nil, err
 	}
-	return req, domain.AnnotateCardReview(rv, priorTimeline), nil
+	coordLinks, err := loadCardReworkCauseLinksTx(ctx, tx, rv.RequestID, rv.CardID, rv.CardVersion)
+	if err != nil {
+		return domain.Request{}, nil, err
+	}
+	return req, domain.AnnotateCardReviewWithLinks(rv, priorTimeline, coordLinks), nil
 }
 
 type reconciledCardReviewRow struct {

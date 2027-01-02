@@ -586,7 +586,8 @@ func TestStatusHonestReviewLegacySharedVsTaskResultCardAndExternalStates(t *test
 	for _, want := range []string{
 		"внешний результат записан (eeeeeeee) · ждёт закрытия извне · адресат: владелец · artelctl requests close-external --request " + reqLegacy + " --revision " + strings.Repeat("e", 40) + " (--block-event-id <EVT> | --expected-review-id <REV>) --reason \"<причина>\"",
 		"принято, ждёт решения по ревью · остановка: финальное ревью (review_failed)",
-		"остановка ревью задачи #211 (2/5 · повтор причины: heuristic repeat: auth.go) · не принята · адресат: владелец",
+		"остановка ревью задачи #211 (2/5 · осталось раундов: 3 · повтор причины: heuristic repeat: auth.go) · не принята · адресат: владелец",
+		"review-repeat-clear --strategy ...",
 		"проверяется: ревью задачи #212 (r1) · адресат: система",
 		"#220   [закрыто внешне  ]",
 	} {
@@ -675,7 +676,7 @@ func TestStatusHonestReviewLegacySharedVsTaskResultCardAndExternalStates(t *test
 	var comboOut bytes.Buffer
 	printStatusText(&comboOut, comboReport, "demo", store.ClosedFilterRecent)
 	comboText := comboOut.String()
-	if !strings.Contains(comboText, "остановка ревью задачи #213 (2/5 · повтор причины: heuristic repeat: auth.go)") {
+	if !strings.Contains(comboText, "остановка ревью задачи #213 (2/5 · осталось раундов: 3 · повтор причины: heuristic repeat: auth.go)") {
 		t.Fatalf("failed candidate_review tech-op hid repeat-stop in status:\n%s", comboText)
 	}
 	if !strings.Contains(comboText, "проверяется: ревью задачи #214 (r5)") {
@@ -767,7 +768,30 @@ func TestStatusHonestReviewLegacySharedVsTaskResultCardAndExternalStates(t *test
 	if strings.Contains(staleText, "--card "+cardOptExhausted) {
 		t.Fatalf("optional review (review_required=false) without repeat-stop must NOT print exhausted owner hint:\n%s", staleText)
 	}
-	if !strings.Contains(staleText, "остановка ревью задачи #222 (2/5 · повтор причины: heuristic repeat: opt.go)") {
+	if !strings.Contains(staleText, "остановка ревью задачи #222 (2/5 · осталось раундов: 3 · повтор причины: heuristic repeat: opt.go)") {
 		t.Fatalf("optional review with active repeat-stop MUST still surface repeat-stop hint:\n%s", staleText)
+	}
+	// Mandatory budget exhausted via failed candidate_review tech-op must surface explicit budget limit hint
+	// (distinct from repeat-stop and generic tech-op stop).
+	cardCandLimit := uuid.NewV4().String()
+	limitReport := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{{
+			ID: "card:" + cardCandLimit, Kind: "card", ProjectName: "demo",
+			RequestID: reqTR, RequestShortID: 210, RequestGoal: "Limit vs Repeat", RequestState: "in_progress",
+			ProtocolVersion: domain.RequestProtocolTaskResult,
+			CardID:          &cardCandLimit, CardShortID: 223, Title: "Cand Limit Exhausted", BoardStage: "review",
+			ActiveTechOp: &domain.KanbanTechOpSummary{
+				ID: uuid.NewV4().String(), Kind: domain.TechOpKindCandidateReview,
+				Status: domain.TechOpStatusFailed, ErrorCode: "review_failed",
+			},
+			ReviewBudget: &domain.KanbanReviewBudgetSummary{
+				ReviewRequired: &reqTrue, ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+			},
+		}},
+	}
+	var limitOut bytes.Buffer
+	printStatusText(&limitOut, limitReport, "demo", store.ClosedFilterRecent)
+	if !strings.Contains(limitOut.String(), "ревью задачи 5/5 · лимит исчерпан") || strings.Contains(limitOut.String(), "повтор причины") {
+		t.Fatalf("exhausted mandatory candidate_review must surface explicit budget limit distinct from repeat-stop:\n%s", limitOut.String())
 	}
 }

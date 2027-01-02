@@ -34,7 +34,7 @@ var requestCommands = map[string]requestCommand{
 	"review-continue":     {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id expected_pause_id expected_result_version review_scope decision_id choice responder_kind"},
 	"review-pause":        {"POST", "/{request}/reviews/pause", "mode expected_review_id reason expected_block_event_id expected_pause_id decision_id choice responder_kind"},
 	"review-resume":       {"DELETE", "/{request}/reviews/pause", "expected_pause_id"},
-	"review-repeat-clear": {"POST", "/{request}/cards/{card}/reviews/repeat-stop/clear", "expected_stop_id expected_review_id expected_result_version expected_block_event_id reason"},
+	"review-repeat-clear": {"POST", "/{request}/cards/{card}/reviews/repeat-stop/clear", "expected_stop_id expected_review_id expected_result_version expected_block_event_id strategy reason"},
 	"review-budget":       {"GET", "/{request}/reviews/budget", ""},
 	"reviews":             {"GET", "/{request}/reviews", "after limit"},
 	"review":              {"GET", "/{request}/reviews/{review}", ""},
@@ -48,7 +48,7 @@ var requestCommands = map[string]requestCommand{
 	"card":                {"GET", "/{request}/cards/{card}", ""},
 	"card-results":        {"GET", "/{request}/cards/{card}/results", "after limit version"},
 	"approve-card":        {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
-	"move":                {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action evidence artifact_content artifact_media_type"},
+	"move":                {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action evidence artifact_content artifact_media_type prior_review_id prior_finding_id cause_criterion cause_mechanism cause_effect"},
 	"submit-candidate":    {"POST", "/{request}/cards/{card}/submit-candidate", "expected_version summary"},
 	"switch-executor":     {"POST", "/{request}/switch-executor", "profile version role card_id expected_block_event_id"},
 	"transitions":         {"GET", "/{request}/cards/{card}/transitions", "after limit"},
@@ -147,6 +147,28 @@ func (c *requestCLI) setTaskSpecPostField(field, value string) error {
 	return nil
 }
 
+func (c *requestCLI) setCauseLinkPostField(field, value string) error {
+	if value == "" {
+		return errors.New("non-empty value required")
+	}
+	linkMap, _ := c.body["cause_link"].(map[string]any)
+	if linkMap == nil {
+		linkMap = map[string]any{}
+		c.body["cause_link"] = linkMap
+	}
+	switch field {
+	case "prior_review_id", "prior_finding_id":
+		linkMap[field] = value
+	case "cause_criterion":
+		linkMap["criterion"] = value
+	case "cause_mechanism":
+		linkMap["mechanism"] = value
+	case "cause_effect":
+		linkMap["effect"] = value
+	}
+	return nil
+}
+
 func (c *requestCLI) setEnumPostField(field, value string) (bool, error) {
 	switch field {
 	case "protocol_version":
@@ -172,6 +194,10 @@ func (c *requestCLI) setEnumPostField(field, value string) (bool, error) {
 	case "mode":
 		if !domain.ValidReviewPauseMode(value) {
 			return true, errors.New("invalid mode (expected local_rework or paused)")
+		}
+	case "strategy":
+		if !domain.ValidRepeatClearStrategy(value) {
+			return true, errors.New("invalid strategy (expected rework_new_approach or narrow_to_manual_fallback)")
 		}
 	default:
 		return false, nil
@@ -206,6 +232,8 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 		c.body[field] = append(existing, spec)
 	case "subject", "expected_result", "deliverable_kind", "delivery_target", "acceptance_criteria", "verification_method", "manual_fallback", "exclusions":
 		return c.setTaskSpecPostField(field, value)
+	case "prior_review_id", "prior_finding_id", "cause_criterion", "cause_mechanism", "cause_effect":
+		return c.setCauseLinkPostField(field, value)
 	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id", "expected_review_id", "expected_pause_id", "expected_stop_id", "decision_id", "review_id":
 		if value == "" {
 			return errors.New("non-empty value required")

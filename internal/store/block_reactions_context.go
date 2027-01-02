@@ -101,17 +101,27 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 	return true, nil
 }
 
-func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
+func isRepeatCauseStoppedReview(rv domain.RequestReview) bool {
 	if rv.Diagnostic != nil {
 		if rv.Diagnostic.ReasonCode == "repeat_cause_stopped" || rv.Diagnostic.NextStep == "owner_review_repeat_stop" {
-			return false
-		}
-		if rv.Diagnostic.NextStep == "review_round_limit_reached" {
 			return true
 		}
+		if rv.Diagnostic.NextStep == "review_round_limit_reached" {
+			return false
+		}
 	}
-	if strings.Contains(rv.StopReason, "repeat-stop") || strings.Contains(rv.StopReason, "repeated cause") {
+	if strings.Contains(rv.StopReason, "review round limit") || strings.Contains(rv.StopReason, "round limit") {
 		return false
+	}
+	return strings.Contains(rv.StopReason, "repeat-stop") || strings.Contains(rv.StopReason, "repeated cause")
+}
+
+func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
+	if isRepeatCauseStoppedReview(rv) {
+		return false
+	}
+	if rv.Diagnostic != nil && rv.Diagnostic.NextStep == "review_round_limit_reached" {
+		return true
 	}
 	if strings.Contains(rv.StopReason, "review round limit") || strings.Contains(rv.StopReason, "round limit") {
 		return true
@@ -125,6 +135,9 @@ func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
 func classifyReviewBlockCause(rv domain.RequestReview, limitReached bool) string {
 	switch rv.State {
 	case domain.RequestReviewFailed:
+		if isRepeatCauseStoppedReview(rv) {
+			return domain.BlockCauseReviewRepeatStopped
+		}
 		if limitReached {
 			return domain.BlockCauseReviewRoundLimitFailed
 		}
@@ -223,6 +236,39 @@ func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockRe
 		ctxOut.SourcesExpected = rv.Sources.Expected
 		ctxOut.SourcesReported = rv.Sources.Reported
 		ctxOut.SourcesDegradedCount = len(rv.Sources.Degraded)
+	}
+	if len(rv.CauseGroups) > 0 {
+		ctxOut.CauseGroupsCount = len(rv.CauseGroups)
+	}
+	if cardID != "" && isRepeatCauseStoppedReview(rv) {
+		if stop, sErr := loadCardReviewRepeatStopByReviewIDTx(ctx, tx, r.RequestID, rv.ID); sErr != nil {
+			return nil, "", sErr
+		} else if stop != nil {
+			// Strictly typed privacy-safe metadata ONLY: no file paths, titles, or finding prose.
+			ctxOut.RepeatStopActive = stop.State == domain.CardReviewRepeatStopActive
+			ctxOut.RepeatStopID = stop.StopID
+			ctxOut.PriorReviewID = stop.PriorReviewID
+			ctxOut.ResultVersion = stop.ResultVersion
+			ctxOut.PriorResultVersion = stop.PriorResultVersion
+			ctxOut.PriorHeadRevision = stop.PriorHeadRevision
+			ctxOut.RepeatProofBasis = stop.ProofBasis
+			ctxOut.RemainingRounds = stop.RemainingRoundsAtStop
+			ctxOut.EffectiveMaxRounds = stop.EffectiveMaxRoundsAtStop
+			ctxOut.BudgetRemaining = stop.BudgetRemainingAtStop
+			if !stop.BudgetRemainingAtStop && stop.EffectiveMaxRoundsAtStop > 0 {
+				ctxOut.RoundLimitReached = true
+			}
+			ctxOut.MatchedFindingsCount = len(stop.MatchedFindings)
+			if len(stop.StrategyOptions) > 0 {
+				opts := make([]string, 0, len(stop.StrategyOptions))
+				for _, opt := range stop.StrategyOptions {
+					if opt.Available {
+						opts = append(opts, opt.Strategy)
+					}
+				}
+				ctxOut.StrategyOptions = opts
+			}
+		}
 	}
 	return ctxOut, causeCode, nil
 }

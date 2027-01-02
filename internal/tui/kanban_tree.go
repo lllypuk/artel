@@ -551,9 +551,13 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	if item.CardRevision != "" {
 		parts = append(parts, "карт."+ShortID(item.CardRevision))
 	}
-	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
-		parts = append(parts, "! повтор ревью (владелец)")
-	} else if item.Blocked != nil {
+	switch {
+	case item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive:
+		rem := max(0, item.ReviewBudget.EffectiveMaxRounds-item.ReviewBudget.ConsumedRounds)
+		parts = append(parts, fmt.Sprintf("! повтор ревью (%d/%d · ост. %d · владелец)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds, rem))
+	case isItemReviewBudgetAwaitingOwner(item) && item.ReviewBudget != nil && item.ReviewBudget.Exhausted && item.ReviewBudget.PauseMode == "":
+		parts = append(parts, fmt.Sprintf("! лимит ревью (%d/%d · владелец)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds))
+	case item.Blocked != nil:
 		parts = append(parts, "! блок")
 	}
 	return styledLine{text: Truncate(strings.Join(parts, " · "), width), style: kanbanTreeCardStyle(item, selected)}

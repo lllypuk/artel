@@ -578,10 +578,11 @@ func formatTaskTerminalPrimaryLine(item store.KanbanTaskItem, fetchedAt, now tim
 
 func formatTaskBlockedPrimaryLine(item store.KanbanTaskItem) (string, string) {
 	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
-		return fmt.Sprintf("Остановка ревью (повтор %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
+		rem := max(0, item.ReviewBudget.EffectiveMaxRounds-item.ReviewBudget.ConsumedRounds)
+		return fmt.Sprintf("Остановка ревью (повтор %d/%d · ост. %d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds, rem), ansiRed
 	}
 	if item.ReviewBudget != nil && item.ReviewBudget.Exhausted && item.Blocked.BlockSource == domain.RequestBlockSourceReview {
-		return fmt.Sprintf("Блок (ревью %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
+		return fmt.Sprintf("Лимит ревью (%d/%d · владелец)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
 	}
 	return fmt.Sprintf("Блок (%s): %s", shortRoleRU(item.Blocked.Role), blockerKindRU(item.Blocked.BlockerKind)), ansiRed
 }
@@ -661,7 +662,8 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 		return "Внешн. итог · ждёт закрытия", ansiYellow
 	}
 	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
-		return fmt.Sprintf("Остановка ревью (повтор %d/%d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds), ansiRed
+		rem := max(0, item.ReviewBudget.EffectiveMaxRounds-item.ReviewBudget.ConsumedRounds)
+		return fmt.Sprintf("Остановка ревью (повтор %d/%d · ост. %d)", item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds, rem), ansiRed
 	}
 	if line, style, ok := formatTaskAcceptedPrimaryLine(item); ok {
 		return line, style
@@ -1008,7 +1010,9 @@ func appendTaskPreviewReviewFlowDetails(details []string, item store.KanbanTaskI
 
 func appendTaskResultPreviewHonestStatus(details []string, item store.KanbanTaskItem) []string {
 	if item.ReviewBudget != nil && item.ReviewBudget.RepeatStopActive {
-		return append(details, "остановка ревью задачи: повтор причины (не принята · адресат: владелец · review-repeat-clear)")
+		rem := max(0, item.ReviewBudget.EffectiveMaxRounds-item.ReviewBudget.ConsumedRounds)
+		return append(details, fmt.Sprintf("остановка ревью задачи: повтор причины (%d/%d · ост. %d · не принята · адресат: владелец · review-repeat-clear)",
+			item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds, rem))
 	}
 	st := item.CardResultState
 	if st != nil && st.AcceptanceState == domain.CardAcceptanceStateAccepted &&
@@ -1020,6 +1024,10 @@ func appendTaskResultPreviewHonestStatus(details []string, item store.KanbanTask
 	}
 	accepted := st != nil && st.AcceptanceState == domain.CardAcceptanceStateAccepted
 	if !accepted && isItemReviewBudgetAwaitingOwner(item) {
+		if item.ReviewBudget != nil && item.ReviewBudget.Exhausted && item.ReviewBudget.PauseMode == "" {
+			return append(details, fmt.Sprintf("лимит ревью исчерпан (%d/%d · задача не принята · ждёт решения по ревью · адресат: владелец)",
+				item.ReviewBudget.ConsumedRounds, item.ReviewBudget.EffectiveMaxRounds))
+		}
 		return append(details, "ждёт решения по ревью (задача не принята · адресат: владелец)")
 	}
 	return details

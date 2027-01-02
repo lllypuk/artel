@@ -139,6 +139,7 @@ func loadReviewContractPriorRoundsTx(
 			if len(pr.Findings) >= maxReviewContractPriorFindings {
 				break
 			}
+			ev := domain.ExtractFindingCauseEvidence(f)
 			pr.Findings = append(pr.Findings, domain.ReviewContractPriorFinding{
 				ID:                 strings.TrimSpace(f.ID),
 				File:               strings.TrimSpace(f.File),
@@ -146,6 +147,11 @@ func loadReviewContractPriorRoundsTx(
 				Title:              strings.TrimSpace(f.Title),
 				CauseKey:           strings.TrimSpace(f.CauseKey),
 				FingerprintVersion: strings.TrimSpace(f.FingerprintVersion),
+				Criterion:          ev.Criterion,
+				Mechanism:          ev.Mechanism,
+				Effect:             ev.Effect,
+				ControlCase:        ev.ControlCase,
+				Counterexample:     ev.Counterexample,
 			})
 		}
 		out = append(out, pr)

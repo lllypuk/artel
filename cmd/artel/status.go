@@ -373,9 +373,22 @@ func isUnambiguousACPExecutorBlock(b *store.KanbanBlocker) bool {
 	return false
 }
 
+func shouldPrioritizeTaskResultReviewBudgetHint(t store.KanbanTaskItem) bool {
+	if !domain.ProtocolUsesTaskResult(t.ProtocolVersion) || t.CardID == nil || *t.CardID == "" || t.ReviewBudget == nil {
+		return false
+	}
+	if t.ReviewBudget.RepeatStopActive {
+		return true
+	}
+	return t.ReviewBudget.Exhausted &&
+		isReviewBudgetMandatory(t.ReviewBudget) &&
+		t.ActiveReview == nil &&
+		!isActiveCandidateReviewTechOp(t.ActiveTechOp) &&
+		!isLatestReviewPassedForCurrentCandidate(t)
+}
+
 func formatStatusCardStopHint(t store.KanbanTaskItem, connSuffix string) string {
-	if domain.ProtocolUsesTaskResult(t.ProtocolVersion) && t.CardID != nil && *t.CardID != "" &&
-		t.ReviewBudget != nil && t.ReviewBudget.RepeatStopActive {
+	if shouldPrioritizeTaskResultReviewBudgetHint(t) {
 		return formatTaskResultCardReviewBudgetHint(t, *t.CardID, connSuffix)
 	}
 	if isStoppedTechOp(t.ActiveTechOp) {
@@ -438,8 +451,9 @@ func formatTaskResultCardReviewBudgetHint(t store.KanbanTaskItem, cardID, connSu
 		if cause == "" {
 			cause = "повтор замечания"
 		}
-		return fmt.Sprintf("остановка ревью задачи #%d (%d/%d · повтор причины: %s) · не принята · адресат: владелец · artelctl requests review-budget --request %s --card %s%s (снятие: review-repeat-clear)",
-			t.DisplayShortID(), rb.ConsumedRounds, rb.EffectiveMaxRounds, cause, t.RequestID, cardID, connSuffix)
+		rem := max(0, rb.EffectiveMaxRounds-rb.ConsumedRounds)
+		return fmt.Sprintf("остановка ревью задачи #%d (%d/%d · осталось раундов: %d · повтор причины: %s) · не принята · адресат: владелец · artelctl requests review-budget --request %s --card %s%s (снятие: review-repeat-clear --strategy ...)",
+			t.DisplayShortID(), rb.ConsumedRounds, rb.EffectiveMaxRounds, rem, cause, t.RequestID, cardID, connSuffix)
 	}
 	if rb.PauseMode == "" && (!rb.Exhausted || !isReviewBudgetMandatory(rb)) {
 		return ""

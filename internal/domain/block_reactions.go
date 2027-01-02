@@ -46,6 +46,7 @@ const (
 
 	BlockCauseReviewRoundLimitFailed     = "review_round_limit_failed"
 	BlockCauseReviewRoundLimitDegraded   = "review_round_limit_degraded"
+	BlockCauseReviewRepeatStopped        = "review_repeat_stopped"
 	BlockCauseReviewDegraded             = "review_degraded"
 	BlockCauseReviewError                = "review_error"
 	BlockCauseReviewInterrupted          = "review_interrupted"
@@ -201,6 +202,19 @@ type BlockReactionReviewContext struct {
 	FindingSeverityCounts map[string]int `json:"finding_severity_counts"`
 	OpenQuestionsCount    int            `json:"open_questions_count"`
 	RetryOf               string         `json:"retry_of,omitempty"`
+	RepeatStopActive      bool           `json:"repeat_stop_active,omitempty"`
+	RepeatStopID          string         `json:"repeat_stop_id,omitempty"`
+	PriorReviewID         string         `json:"prior_review_id,omitempty"`
+	ResultVersion         int64          `json:"result_version,omitempty"`
+	PriorResultVersion    int64          `json:"prior_result_version,omitempty"`
+	PriorHeadRevision     string         `json:"prior_head_revision,omitempty"`
+	RepeatProofBasis      string         `json:"repeat_proof_basis,omitempty"`
+	RemainingRounds       int            `json:"remaining_rounds,omitempty"`
+	EffectiveMaxRounds    int            `json:"effective_max_rounds,omitempty"`
+	BudgetRemaining       bool           `json:"budget_remaining,omitempty"`
+	MatchedFindingsCount  int            `json:"matched_findings_count,omitempty"`
+	CauseGroupsCount      int            `json:"cause_groups_count,omitempty"`
+	StrategyOptions       []string       `json:"strategy_options,omitempty"`
 	CreatedAt             string         `json:"created_at"`
 	StartedAt             string         `json:"started_at,omitempty"`
 	FinishedAt            string         `json:"finished_at,omitempty"`
@@ -356,6 +370,7 @@ func ValidBlockCauseCode(code string) bool {
 	switch code {
 	case BlockCauseReviewRoundLimitFailed,
 		BlockCauseReviewRoundLimitDegraded,
+		BlockCauseReviewRepeatStopped,
 		BlockCauseReviewDegraded,
 		BlockCauseReviewError,
 		BlockCauseReviewInterrupted,

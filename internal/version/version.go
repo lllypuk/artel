@@ -3,4 +3,4 @@
 package version
 
 // Release is the current Artel release version string without a leading "v".
-const Release = "0.9.2"
+const Release = "0.9.3"

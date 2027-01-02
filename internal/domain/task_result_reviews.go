@@ -55,6 +55,8 @@ func (rv CardReview) ToRequestReview() RequestReview {
 		GatingCount:       rv.GatingCount,
 		Sources:           rv.Sources,
 		Findings:          rv.Findings,
+		CauseGroups:       rv.CauseGroups,
+		UncertainLinks:    rv.UncertainLinks,
 		OpenQuestions:     rv.OpenQuestions,
 		FindingsTruncated: rv.FindingsTruncated,
 		ContractBoundary:  rv.ContractBoundary,
@@ -98,6 +100,8 @@ type CardReview struct {
 	GatingCount       int                         `json:"gating_count"`
 	Sources           *RequestReviewSources       `json:"sources,omitempty"`
 	Findings          []RequestReviewFinding      `json:"findings"`
+	CauseGroups       []CardReviewCauseGroup      `json:"cause_groups,omitempty"`
+	UncertainLinks    []CardReviewUncertainLink   `json:"uncertain_links,omitempty"`
 	OpenQuestions     []RequestReviewOpenQuestion `json:"open_questions,omitempty"`
 	FindingsTruncated bool                        `json:"findings_truncated,omitempty"`
 	ContractBoundary  *ReviewContractBoundary     `json:"contract_boundary,omitempty"`

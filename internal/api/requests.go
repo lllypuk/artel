@@ -50,14 +50,14 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/cards/{card}/reviews/continue", "card-review-continue", "revision verification reason expected_result_version", "expected_block_event_id expected_review_id expected_pause_id review_scope decision_id choice responder_kind"},
 	{"POST", "/{request}/cards/{card}/reviews/pause", "card-review-pause", "mode expected_review_id reason", "expected_block_event_id expected_pause_id decision_id choice responder_kind"},
 	{"DELETE", "/{request}/cards/{card}/reviews/pause", "card-review-pause-clear", "", ""},
-	{"POST", "/{request}/cards/{card}/reviews/repeat-stop/clear", "card-review-repeat-clear", "expected_stop_id expected_review_id expected_result_version expected_block_event_id reason", ""},
+	{"POST", "/{request}/cards/{card}/reviews/repeat-stop/clear", "card-review-repeat-clear", "expected_stop_id expected_review_id expected_result_version expected_block_event_id reason", "strategy"},
 	{"GET", "/{request}/cards/{card}/reviews/budget", "card-review-budget", "", ""},
 	{"GET", "/{request}/cards/{card}/reviews", "card-reviews", "", ""},
 	{"GET", "/{request}/cards/{card}/reviews/{review}", "card-review", "", ""},
 	{"GET", "/{request}/cards/{card}/checks", "card-checks", "", ""},
 	{"POST", "/{request}/cards/{card}/checks/run", "card-run-checks", "", "revision expected_result_version"},
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
-	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action evidence artifact_content artifact_media_type"},
+	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action evidence artifact_content artifact_media_type cause_link"},
 	{"POST", "/{request}/cards/{card}/submit-candidate", "submit-candidate", "expected_version summary", ""},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
 	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
@@ -388,11 +388,21 @@ func validateWorkRequestActionFields(w http.ResponseWriter, action string, field
 		}
 	case "review-pause", "review-pause-clear", "card-review-pause", "card-review-pause-clear":
 		return validateReviewPauseJSONFields(w, action, fields, in)
+	case "card-review-repeat-clear":
+		return validateCardRepeatClearJSONFields(w, fields, in)
 	case "ask":
 		if _, present := fields["review_id"]; present && in.ReviewID == "" {
 			publicError(w, domain.Invalid("canonical review_id UUID required"))
 			return false
 		}
+	}
+	return true
+}
+
+func validateCardRepeatClearJSONFields(w http.ResponseWriter, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if _, present := fields["strategy"]; present && !domain.ValidRepeatClearStrategy(in.Strategy) {
+		publicError(w, domain.Invalid("strategy must be rework_new_approach or narrow_to_manual_fallback"))
+		return false
 	}
 	return true
 }

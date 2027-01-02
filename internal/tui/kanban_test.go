@@ -1934,18 +1934,27 @@ func TestKanbanHonestReviewAndExternalClosureStatuses(t *testing.T) {
 	}
 
 	assertTaskPrimaryAndPreview(itemChecking, "Ревью r1: идёт", "проверяется (адресат: система)", "Принято")
-	assertTaskPrimaryAndPreview(itemRepeat, "Остановка ревью (повтор 2/5)", "не принята · адресат: владелец", "Принято")
+	assertTaskPrimaryAndPreview(itemRepeat, "Остановка ревью (повтор 2/5 · ост. 3)", "остановка ревью задачи: повтор причины (2/5 · ост. 3 · не принята · адресат: владелец", "Принято")
+	itemExhausted := itemRepeat
+	itemExhausted.Title = "Лимит раундов"
+	itemExhausted.ReviewBudget = &domain.KanbanReviewBudgetSummary{
+		ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3, Exhausted: true,
+	}
+	assertTaskPrimaryAndPreview(itemExhausted, "Лимит ревью (5/5 · владелец)", "лимит ревью исчерпан (5/5 · задача не принята · ждёт решения по ревью · адресат: владелец)", "повтор")
 	assertTaskPrimaryAndPreview(itemMR, "Принято (v1) · ждёт MR", "ждёт публикации MR", "")
 	assertTaskPrimaryAndPreview(itemLegacyAccepted, "Принято · ждёт ревью (Влад.)", "принято, ждёт решения по ревью", "")
 	assertTaskPrimaryAndPreview(itemExtWait, "Внешн. итог · ждёт закрытия", "внешний результат записан", "Закрыт извне")
 	assertTaskPrimaryAndPreview(itemExtClosed, "Закрыт извне", "закрыто внешне (не done)", "Готово")
 
-	// Tree view renders concrete card stages and request tags cleanly.
+	// Tree view renders concrete card stages and request tags cleanly (distinguishing repeat-stop, limit, and running review).
 	if line := formatKanbanTreeCardLine(itemChecking, false, false, 120, "").text; !strings.Contains(line, "[проверяется]") {
 		t.Fatalf("tree checking card missing [проверяется]: %s", line)
 	}
-	if line := formatKanbanTreeCardLine(itemRepeat, false, false, 120, "").text; !strings.Contains(line, "! повтор ревью (владелец)") || strings.Contains(line, "Принято") {
+	if line := formatKanbanTreeCardLine(itemRepeat, false, false, 120, "").text; !strings.Contains(line, "! повтор ревью (2/5 · ост. 3 · владелец)") || strings.Contains(line, "Принято") {
 		t.Fatalf("tree repeat-stop card unexpected: %s", line)
+	}
+	if line := formatKanbanTreeCardLine(itemExhausted, false, false, 120, "").text; !strings.Contains(line, "! лимит ревью (5/5 · владелец)") || strings.Contains(line, "повтор") {
+		t.Fatalf("tree exhausted-limit card unexpected: %s", line)
 	}
 	if line := formatKanbanTreeCardLine(itemMR, true, false, 120, "").text; !strings.Contains(line, "[ждёт MR]") {
 		t.Fatalf("tree MR wait card missing [ждёт MR]: %s", line)

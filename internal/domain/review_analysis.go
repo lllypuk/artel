@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -19,13 +20,17 @@ var (
 	reEvidenceNegated    = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(?:(?:not|never|un|non[-\s]?|cannot|can't|could\s+not|couldn't|unable\s+to|was\s+not|were\s+not|has\s+not|have\s+not|without|no)\s*(?:(?:been|be)\s+)?(?:reproduc\p{L}*|repro(?:$|[^\p{L}\p{N}_]))|(?:не\s+(?:было|был\p{L}*|удалось)\s+|не\s+|без\s+)воспроизв\p{L}*)`)
 	reEvidenceStatic     = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(?:static\s+analysis|static\s+inspection|code\s+inspection|статическ\p{L}*\s+(?:анализ\p{L}*|проверк\p{L}*|инспекц\p{L}*))(?:$|[^\p{L}\p{N}_])`)
 	reEvidenceReproduced = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(?:(?:reproduced|observed\s+output|test\s+failed|non-?zero\s+exit\s+code|exit\s+code\s*(?:=|:)?\s*[1-9]\d*|exited\s+with\s+(?:status|code)\s+[1-9]\d*|воспроизвед\p{L}*)(?:$|[^\p{L}\p{N}_])|(?:repro|fail|panic):)`)
+	reStructuredID       = regexp.MustCompile(`^[\p{L}][\p{L}\p{N}._:/-]{1,127}$`)
+	reStructuredLine     = regexp.MustCompile(`(?i)^\s*(?:[-*]\s+)?(?:\*\*)?(criterion|criteria|критерий|mechanism|rule|механизм|правило|effect|consequence|эффект|следствие|control|control[-\s]case|контроль|counterexample|counter[-\s]example|контрпример|prior[-\s]finding|relates[-\s]to|предыдущее[-\s]замечание)(?:\*\*)?\s*:\s*(.+?)\s*$`)
 )
 
 var genericAmbiguousTitleWords = map[string]bool{
 	"bug": true, "bugs": true, "fix": true, "issue": true, "issues": true,
 	"error": true, "errors": true, "problem": true, "defect": true, "warning": true,
 	"finding": true, "review": true, "code": true, "test": true, "check": true,
+	"other": true, "general": true, "misc": true, "unknown": true, "none": true,
 	"ошибка": true, "проблема": true, "дефект": true, "баг": true, "замечание": true,
+	"общее": true, "разное": true, "неизвестно": true,
 }
 
 // NormalizeFindingPath normalizes a finding's relative file path while
@@ -81,14 +86,7 @@ func NormalizeFindingTitleForCauseKey(raw string) (string, int) {
 		if len([]rune(w)) < 2 || genericAmbiguousTitleWords[w] {
 			continue
 		}
-		allDigits := true
-		for _, r := range w {
-			if !unicode.IsDigit(r) {
-				allDigits = false
-				break
-			}
-		}
-		if allDigits {
+		if isAllDigits(w) {
 			continue
 		}
 		meaningful++
@@ -96,11 +94,107 @@ func NormalizeFindingTitleForCauseKey(raw string) (string, int) {
 	return norm, meaningful
 }
 
-// ComputeFindingCauseKeyV1 computes Artel's versioned heuristic cause key for a
-// revmux finding from its normalized case-preserving relative path and
-// normalized title. Line numbers, commit SHAs, round numbers, source order, and
-// lenses are excluded so edits or roster changes keep matching the same defect.
-// Blank or ambiguous inputs return ("", "") and MUST never trigger auto-stop.
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func boundUTF8Bytes(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return strings.TrimSpace(s[:n])
+}
+
+func cleanStructuredLabelValue(raw string, maxBytes int) string {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, "`*")
+	s = strings.TrimSpace(s)
+	return boundUTF8Bytes(s, maxBytes)
+}
+
+var operatorNormTokens = map[string]bool{
+	"oplt": true, "opgt": true, "ople": true, "opge": true, "opne": true, "opeq": true,
+}
+
+var operatorReplacer = strings.NewReplacer(
+	"<=", " ople ",
+	">=", " opge ",
+	"!=", " opne ",
+	"<>", " opne ",
+	"==", " opeq ",
+	"<", " oplt ",
+	">", " opgt ",
+	"=", " opeq ",
+)
+
+// NormalizeCauseIdentifier canonicalizes one grounded cause component
+// (criterion, mechanism, or verifiable effect) and reports whether it is
+// concrete enough for grounded v2 matching (rejecting empty or generic tokens).
+// Comparison operators (<, <=, >, >=, !=, ==, =) are preserved as canonical
+// tokens so opposite conditions (e.g. "count < 2" vs "count > 2") never collide.
+func NormalizeCauseIdentifier(raw string) (string, bool) {
+	trimmed := cleanStructuredLabelValue(raw, 512)
+	if trimmed == "" {
+		return "", false
+	}
+	s := reCauseHexSHA.ReplaceAllString(trimmed, " ")
+	s = reCauseLineRef.ReplaceAllString(s, " ")
+	s = reCauseRoundRef.ReplaceAllString(s, " ")
+	s = operatorReplacer.Replace(s)
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	norm := strings.TrimSpace(reCauseSpaceNorm.ReplaceAllString(b.String(), " "))
+	if norm == "" {
+		return "", false
+	}
+	words := strings.Fields(norm)
+	meaningfulAlpha := 0
+	hasDigit := false
+	for _, w := range words {
+		if isAllDigits(w) {
+			hasDigit = true
+			continue
+		}
+		if len([]rune(w)) < 2 || genericAmbiguousTitleWords[w] || operatorNormTokens[w] {
+			continue
+		}
+		meaningfulAlpha++
+	}
+	if meaningfulAlpha >= 2 {
+		return norm, true
+	}
+	// Accept compact structured rule IDs such as "AC-1", "CRIT_02", "INV-3"
+	// where raw is a single canonical identifier containing a separator and
+	// at least one non-generic alpha token plus a digit.
+	if meaningfulAlpha == 1 && hasDigit && reStructuredID.MatchString(trimmed) &&
+		strings.ContainsAny(trimmed, "_-.:/") {
+		return norm, true
+	}
+	return norm, false
+}
+
+// ComputeFindingCauseKeyV1 computes Artel's legacy v1 heuristic cause key from
+// normalized relative path and title. Retained only for historical records and
+// non-gating uncertain hints; it NEVER proves an MVP repeat-stop on its own.
 func ComputeFindingCauseKeyV1(file, title string) (string, string) {
 	normPath := NormalizeFindingPath(file)
 	if normPath == "" {
@@ -112,6 +206,124 @@ func ComputeFindingCauseKeyV1(file, title string) (string, string) {
 	}
 	sum := sha256.Sum256([]byte(FindingFingerprintVersionV1 + "\x00" + normPath + "\x00" + normTitle))
 	return FindingFingerprintVersionV1 + ":" + hex.EncodeToString(sum[:8]), FindingFingerprintVersionV1
+}
+
+// ComputeFindingCauseKeyV2 computes Artel's grounded v2 cause key from a
+// concrete (criterion, mechanism, effect) triple. File path, line number,
+// title, source order, lenses, and specific control/counterexample strings are
+// excluded so reworded/relocated repeats of the same invariant still match
+// while distinct defects in the same file never collide.
+func ComputeFindingCauseKeyV2(criterion, mechanism, effect string) (string, string) {
+	normCrit, okCrit := NormalizeCauseIdentifier(criterion)
+	normMech, okMech := NormalizeCauseIdentifier(mechanism)
+	normEff, okEff := NormalizeCauseIdentifier(effect)
+	if !okCrit || !okMech || !okEff {
+		return "", ""
+	}
+	sum := sha256.Sum256([]byte(FindingFingerprintVersionV2 + "\x00" + normCrit + "\x00" + normMech + "\x00" + normEff))
+	return FindingFingerprintVersionV2 + ":" + hex.EncodeToString(sum[:8]), FindingFingerprintVersionV2
+}
+
+// ComputeCoordinatorLinkCauseKey derives a deterministic v2 key for a
+// validated coordinator evidence link bound to (criterion, mechanism[, effect]).
+func ComputeCoordinatorLinkCauseKey(criterion, mechanism, effect string) string {
+	normCrit, okCrit := NormalizeCauseIdentifier(criterion)
+	normMech, okMech := NormalizeCauseIdentifier(mechanism)
+	if !okCrit || !okMech {
+		return ""
+	}
+	normEff, okEff := NormalizeCauseIdentifier(effect)
+	payload := FindingFingerprintVersionV2 + "-coord\x00" + normCrit + "\x00" + normMech
+	if okEff {
+		payload += "\x00" + normEff
+	}
+	sum := sha256.Sum256([]byte(payload))
+	return FindingFingerprintVersionV2 + ":" + hex.EncodeToString(sum[:8])
+}
+
+type structuredFieldTracker struct {
+	critConflict bool
+	mechConflict bool
+	effConflict  bool
+}
+
+func assignStructuredCauseField(dst *string, conflict *bool, val string) {
+	if *conflict {
+		return
+	}
+	if *dst == "" {
+		*dst = val
+		return
+	}
+	prevNorm, _ := NormalizeCauseIdentifier(*dst)
+	newNorm, _ := NormalizeCauseIdentifier(val)
+	if prevNorm != newNorm {
+		*conflict = true
+		*dst = ""
+	}
+}
+
+func scanStructuredCauseLines(text string, dst *FindingCauseEvidence, tracker *structuredFieldTracker) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	for line := range strings.SplitSeq(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		m := reStructuredLine.FindStringSubmatch(line)
+		if len(m) != 3 {
+			continue
+		}
+		label := strings.ToLower(strings.TrimSpace(m[1]))
+		val := cleanStructuredLabelValue(m[2], 512)
+		if val == "" {
+			continue
+		}
+		switch label {
+		case "criterion", "criteria", "критерий":
+			assignStructuredCauseField(&dst.Criterion, &tracker.critConflict, val)
+		case "mechanism", "rule", "механизм", "правило":
+			assignStructuredCauseField(&dst.Mechanism, &tracker.mechConflict, val)
+		case "effect", "consequence", "эффект", "следствие":
+			assignStructuredCauseField(&dst.Effect, &tracker.effConflict, val)
+		case "control", "control-case", "control case", "контроль":
+			if dst.ControlCase == "" {
+				dst.ControlCase = val
+			}
+		case "counterexample", "counter-example", "контрпример":
+			if dst.Counterexample == "" {
+				dst.Counterexample = val
+			}
+		case "prior-finding", "prior finding", "relates-to", "предыдущее-замечание":
+			if dst.PriorFindingRef == "" {
+				dst.PriorFindingRef = boundUTF8Bytes(val, 200)
+			}
+		}
+	}
+}
+
+// ExtractFindingCauseEvidence deterministically extracts structured cause
+// fields from explicit fields on f or strict line-anchored labels inside
+// f.Body / f.Reason. Conflicting duplicate Criterion/Mechanism/Effect labels
+// invalidate that field and mark Ambiguous=true so ambiguous evidence never
+// drives automatic repeat matching.
+func ExtractFindingCauseEvidence(f RequestReviewFinding) FindingCauseEvidence {
+	ev := FindingCauseEvidence{
+		Criterion:      cleanStructuredLabelValue(f.Criterion, 512),
+		Mechanism:      cleanStructuredLabelValue(f.Mechanism, 512),
+		Effect:         cleanStructuredLabelValue(f.Effect, 512),
+		ControlCase:    cleanStructuredLabelValue(f.ControlCase, 512),
+		Counterexample: cleanStructuredLabelValue(f.Counterexample, 512),
+	}
+	var tracker structuredFieldTracker
+	scanStructuredCauseLines(f.Body, &ev, &tracker)
+	scanStructuredCauseLines(f.Reason, &ev, &tracker)
+	if tracker.critConflict || tracker.mechConflict || tracker.effConflict {
+		ev.Ambiguous = true
+	}
+	return ev
+}
+
+func (e FindingCauseEvidence) hasAnyStructuredCauseField() bool {
+	return e.Ambiguous || e.Criterion != "" || e.Mechanism != "" || e.Effect != ""
 }
 
 // ClassifyFindingSurface classifies whether a finding's file path belongs to
@@ -206,7 +418,7 @@ func ClassifyFindingEvidenceMode(f RequestReviewFinding) string {
 }
 
 // BuildReviewContractBoundary returns the explicit metadata documenting which
-// review fields come natively from external revmux JSON vs Artel heuristics.
+// review fields come natively from external revmux JSON vs Artel analysis.
 func BuildReviewContractBoundary(findingsTruncated bool) *ReviewContractBoundary {
 	return &ReviewContractBoundary{
 		ExternalRevmuxSchema: "revmux_json_v1",
@@ -216,21 +428,28 @@ func BuildReviewContractBoundary(findingsTruncated bool) *ReviewContractBoundary
 		},
 		HeuristicFields: []string{
 			"classification", "surface", "evidence_mode", "cause_key", "lineage",
+			"criterion", "mechanism", "effect", "proof_basis", "cause_groups", "uncertain_links",
 		},
 		GateAuthoritative: true,
 		FindingsTruncated: findingsTruncated,
 	}
 }
 
-// CardReviewRepeatMatch describes overlapping blocking heuristic cause keys
-// between two consecutive verified failed review rounds on distinct result
-// versions.
+// CardReviewRepeatMatch describes proven overlapping blocking causes between
+// two consecutive verified failed review rounds on distinct result versions.
 type CardReviewRepeatMatch struct {
 	PriorReviewID      string
 	PriorResultVersion int64
+	PriorHeadRevision  string
 	FingerprintVersion string
+	ProofBasis         string
 	CauseKeys          []string
 	CauseSummary       string
+	Criterion          string
+	Mechanism          string
+	Effect             string
+	ControlCase        string
+	Counterexample     string
 	MatchedFindings    []CardReviewRepeatFindingMatch
 }
 
@@ -263,92 +482,12 @@ func findPreviousVerifiedFailedRound(priorReviews []CardReview, currentResultVer
 	return nil, false
 }
 
-func indexGatingFindingsByCauseKey(rv *CardReview) map[string]RequestReviewFinding {
-	out := make(map[string]RequestReviewFinding)
-	if rv == nil {
-		return out
-	}
-	for _, f := range rv.Findings {
-		if !isGatingSeverity(f.Severity) {
-			continue
-		}
-		key := f.CauseKey
-		if key == "" {
-			key, _ = ComputeFindingCauseKeyV1(f.File, f.Title)
-		}
-		if key == "" {
-			continue
-		}
-		if _, exists := out[key]; !exists {
-			out[key] = f
-		}
-	}
-	return out
-}
-
 // AnnotateCardReview populates deterministic Artel-side finding annotations,
-// prior-round lineage, and explicit ContractBoundary metadata on rv without
-// ever altering revmux's authoritative gate_passed / gating_count verdict.
-// When rv is a verified failed round whose blocking cause_keys overlap with the
-// immediately preceding verified failed round on a prior result version, it
-// returns a non-nil CardReviewRepeatMatch.
+// intra-round cause groups, compact uncertain links, prior-round lineage, and
+// explicit ContractBoundary metadata on rv without ever altering revmux's
+// authoritative gate_passed / gating_count verdict.
 func AnnotateCardReview(rv *CardReview, priorReviews []CardReview) *CardReviewRepeatMatch {
-	if rv == nil {
-		return nil
-	}
-	if rv.State == RequestReviewPassed || rv.State == RequestReviewFailed || rv.State == RequestReviewDegraded {
-		rv.ContractBoundary = BuildReviewContractBoundary(rv.FindingsTruncated)
-	}
-	prevFailed, hasPrev := findPreviousVerifiedFailedRound(priorReviews, rv.ResultVersion)
-	prevByKey := indexGatingFindingsByCauseKey(prevFailed)
-
-	var (
-		seenKeys []string
-		seenSet  = make(map[string]bool)
-		matches  []CardReviewRepeatFindingMatch
-	)
-	for i := range rv.Findings {
-		f := &rv.Findings[i]
-		f.Classification = ClassifyFindingCategory(*f)
-		f.Surface = ClassifyFindingSurface(f.File)
-		f.EvidenceMode = ClassifyFindingEvidenceMode(*f)
-		key, ver := ComputeFindingCauseKeyV1(f.File, f.Title)
-		f.CauseKey = key
-		f.FingerprintVersion = ver
-		if hasPrev && key != "" && isGatingSeverity(f.Severity) {
-			if prevMatch, ok := prevByKey[key]; ok {
-				f.Lineage = FindingLineageRepeated
-				f.PriorReviewID = prevFailed.ID
-				f.PriorFindingID = prevMatch.ID
-				if !seenSet[key] {
-					seenSet[key] = true
-					seenKeys = append(seenKeys, key)
-					matches = append(matches, CardReviewRepeatFindingMatch{
-						FindingID:      f.ID,
-						PriorFindingID: prevMatch.ID,
-						File:           NormalizeFindingPath(f.File),
-						Title:          strings.TrimSpace(f.Title),
-						CauseKey:       key,
-					})
-				}
-				continue
-			}
-		}
-		f.Lineage = FindingLineageNew
-	}
-	if rv.State != RequestReviewFailed || !hasPrev || len(matches) == 0 {
-		return nil
-	}
-	slices.Sort(seenKeys)
-	summary := formatRepeatCauseSummary(matches)
-	return &CardReviewRepeatMatch{
-		PriorReviewID:      prevFailed.ID,
-		PriorResultVersion: prevFailed.ResultVersion,
-		FingerprintVersion: FindingFingerprintVersionV1,
-		CauseKeys:          seenKeys,
-		CauseSummary:       summary,
-		MatchedFindings:    matches,
-	}
+	return AnnotateCardReviewWithLinks(rv, priorReviews, nil)
 }
 
 func formatRepeatCauseSummary(matches []CardReviewRepeatFindingMatch) string {
@@ -356,14 +495,34 @@ func formatRepeatCauseSummary(matches []CardReviewRepeatFindingMatch) string {
 		return ""
 	}
 	first := matches[0]
-	label := first.Title
-	if first.File != "" && label != "" {
-		label = first.File + ": " + label
-	} else if label == "" {
-		label = first.File
+	label := ""
+	if first.Criterion != "" && first.Mechanism != "" {
+		label = first.Criterion + " / " + first.Mechanism
+		if first.Effect != "" {
+			label += " (" + first.Effect + ")"
+		}
+	} else {
+		label = first.Title
+		if first.File != "" && label != "" {
+			label = first.File + ": " + label
+		} else if label == "" {
+			label = first.File
+		}
+	}
+	prefix := "grounded repeat"
+	if first.ProofBasis == RepeatProofBasisCoordinatorEvidenceLink {
+		prefix = "coordinator-linked repeat"
 	}
 	if len(matches) == 1 {
-		return fmt.Sprintf("heuristic repeat (%s): %s", first.CauseKey, label)
+		return fmt.Sprintf("%s (%s): %s", prefix, first.CauseKey, label)
 	}
-	return fmt.Sprintf("heuristic repeat (%d matching causes, e.g. %s: %s)", len(matches), first.CauseKey, label)
+	return fmt.Sprintf("%s (%d causes, e.g. %s: %s)", prefix, len(matches), first.CauseKey, label)
+}
+
+func appendUniqueString(list []string, val string) []string {
+	val = strings.TrimSpace(val)
+	if val == "" || slices.Contains(list, val) {
+		return list
+	}
+	return append(list, val)
 }

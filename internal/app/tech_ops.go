@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -602,11 +603,16 @@ func convertRevmuxFindingsToTechOp(in []domain.RequestReviewFinding) []domain.Te
 			msg = "review finding"
 		}
 		out = append(out, domain.TechOpFinding{
-			Severity: f.Severity,
-			File:     f.File,
-			Line:     f.Line,
-			Title:    f.Title,
-			Message:  msg,
+			FindingID: strings.TrimSpace(f.ID),
+			Severity:  f.Severity,
+			File:      f.File,
+			Line:      f.Line,
+			Title:     f.Title,
+			Body:      f.Body,
+			Reason:    f.Reason,
+			Sources:   slices.Clone(f.Sources),
+			Lenses:    slices.Clone(f.Lenses),
+			Message:   msg,
 		})
 	}
 	return out

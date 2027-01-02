@@ -579,6 +579,10 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 			return domain.RequestCard{}, err
 		}
 	}
+	validatedCauseLink, err := validateCoordinatorReworkCauseLinkTx(t.ctx, t.tx, t.request, t.Actor, c.ID, in.ReviewAction, in.CauseLink)
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
 	action := applyReviewFlowMutation(&c, in, t.Actor, t.now, deps)
 
 	updatedResultState, err := t.applyTaskResultMoveEffectsTx(&c, in, action, policy)
@@ -586,6 +590,9 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 		return domain.RequestCard{}, err
 	}
 	if err := t.saveReviewFlowMove(c, action); err != nil {
+		return domain.RequestCard{}, err
+	}
+	if err := insertCardReworkCauseLinkTx(t.ctx, t.tx, t.RequestID, c.ID, c.Version, validatedCauseLink, t.now); err != nil {
 		return domain.RequestCard{}, err
 	}
 	change := domain.CardTransition{

@@ -15,21 +15,36 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
+type repeatStopContextPayload struct {
+	ProofBasis               string                                  `json:"proof_basis,omitempty"`
+	Criterion                string                                  `json:"criterion,omitempty"`
+	Mechanism                string                                  `json:"mechanism,omitempty"`
+	Effect                   string                                  `json:"effect,omitempty"`
+	ControlCase              string                                  `json:"control_case,omitempty"`
+	Counterexample           string                                  `json:"counterexample,omitempty"`
+	WhatChanged              []domain.CardReviewVersionChange        `json:"what_changed,omitempty"`
+	RemainingRoundsAtStop    int                                     `json:"remaining_rounds_at_stop,omitempty"`
+	EffectiveMaxRoundsAtStop int                                     `json:"effective_max_rounds_at_stop,omitempty"`
+	BudgetRemainingAtStop    bool                                    `json:"budget_remaining_at_stop,omitempty"`
+	StrategyOptions          []domain.CardReviewRepeatStrategyOption `json:"strategy_options,omitempty"`
+}
+
 func scanCardReviewRepeatStopFullRow(scan func(...any) error) (domain.CardReviewRepeatStop, int, bool, error) {
 	var (
 		s                    domain.CardReviewRepeatStop
 		causeKeysJSON        string
 		matchedFindingsJSON  string
 		verifiedControlsJSON string
+		contextJSON          string
 		gatingCount          int
 		findingsTruncInt     int
 	)
 	err := scan(
 		&s.StopID, &s.RequestID, &s.CardID, &s.ReviewID, &s.PriorReviewID,
-		&s.ResultVersion, &s.PriorResultVersion, &s.HeadRevision, &s.State,
-		&s.FingerprintVersion, &causeKeysJSON, &s.CauseSummary,
-		&matchedFindingsJSON, &verifiedControlsJSON, &gatingCount, &findingsTruncInt, &s.NextStep,
-		&s.BlockEventID, &s.CreatedAt, &s.ClearedAt, &s.ClearedBy, &s.ClearReason,
+		&s.ResultVersion, &s.PriorResultVersion, &s.HeadRevision, &s.PriorHeadRevision,
+		&s.State, &s.FingerprintVersion, &causeKeysJSON, &s.CauseSummary,
+		&matchedFindingsJSON, &verifiedControlsJSON, &contextJSON, &gatingCount, &findingsTruncInt, &s.NextStep,
+		&s.BlockEventID, &s.CreatedAt, &s.ClearedAt, &s.ClearedBy, &s.ClearStrategy, &s.ClearReason,
 	)
 	if err != nil {
 		return domain.CardReviewRepeatStop{}, 0, false, err
@@ -52,6 +67,23 @@ func scanCardReviewRepeatStopFullRow(scan func(...any) error) (domain.CardReview
 	if s.VerifiedControls == nil {
 		s.VerifiedControls = []domain.ReviewContractCheckFact{}
 	}
+	if strings.TrimSpace(contextJSON) != "" && strings.TrimSpace(contextJSON) != "{}" {
+		var payload repeatStopContextPayload
+		if err := json.Unmarshal([]byte(contextJSON), &payload); err != nil {
+			return domain.CardReviewRepeatStop{}, 0, false, err
+		}
+		s.ProofBasis = payload.ProofBasis
+		s.Criterion = payload.Criterion
+		s.Mechanism = payload.Mechanism
+		s.Effect = payload.Effect
+		s.ControlCase = payload.ControlCase
+		s.Counterexample = payload.Counterexample
+		s.WhatChanged = payload.WhatChanged
+		s.RemainingRoundsAtStop = payload.RemainingRoundsAtStop
+		s.EffectiveMaxRoundsAtStop = payload.EffectiveMaxRoundsAtStop
+		s.BudgetRemainingAtStop = payload.BudgetRemainingAtStop
+		s.StrategyOptions = payload.StrategyOptions
+	}
 	return s, gatingCount, findingsTruncInt != 0, nil
 }
 
@@ -61,10 +93,10 @@ func scanCardReviewRepeatStopRow(scan func(...any) error) (domain.CardReviewRepe
 }
 
 const selectCardReviewRepeatStopCols = `SELECT stop_id,request_id,card_id,review_id,prior_review_id,
- result_version,prior_result_version,head_revision,state,fingerprint_version,
- cause_keys_json,cause_summary,matched_findings_json,verified_controls_json,
- gating_count,findings_truncated,
- next_step,block_event_id,created_at,cleared_at,cleared_by,clear_reason
+ result_version,prior_result_version,head_revision,prior_head_revision,
+ state,fingerprint_version,cause_keys_json,cause_summary,matched_findings_json,
+ verified_controls_json,context_json,gating_count,findings_truncated,
+ next_step,block_event_id,created_at,cleared_at,cleared_by,clear_strategy,clear_reason
  FROM card_review_repeat_stops`
 
 type activeRepeatStopReviewRef struct {
@@ -112,6 +144,25 @@ func loadActiveCardReviewRepeatStopTx(ctx context.Context, tx *sql.Tx, cardID st
 	return &stop, nil
 }
 
+func loadCardReviewRepeatStopByReviewIDTx(ctx context.Context, tx *sql.Tx, requestID, reviewID string) (*domain.CardReviewRepeatStop, error) {
+	if reviewID == "" {
+		return nil, nil
+	}
+	hasTbl, err := hasTable(ctx, tx, "card_review_repeat_stops")
+	if err != nil || !hasTbl {
+		return nil, err
+	}
+	row := tx.QueryRowContext(ctx, selectCardReviewRepeatStopCols+` WHERE request_id=? AND review_id=? LIMIT 1`, requestID, reviewID)
+	stop, err := scanCardReviewRepeatStopRow(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &stop, nil
+}
+
 func insertCardReviewRepeatStopTx(ctx context.Context, tx *sql.Tx, stop domain.CardReviewRepeatStop, gatingCount int, findingsTruncated bool) error {
 	causeKeysJSON, err := json.Marshal(stop.CauseKeys)
 	if err != nil {
@@ -129,21 +180,39 @@ func insertCardReviewRepeatStopTx(ctx context.Context, tx *sql.Tx, stop domain.C
 	if err != nil {
 		return err
 	}
+	ctxPayload := repeatStopContextPayload{
+		ProofBasis:               stop.ProofBasis,
+		Criterion:                stop.Criterion,
+		Mechanism:                stop.Mechanism,
+		Effect:                   stop.Effect,
+		ControlCase:              stop.ControlCase,
+		Counterexample:           stop.Counterexample,
+		WhatChanged:              stop.WhatChanged,
+		RemainingRoundsAtStop:    stop.RemainingRoundsAtStop,
+		EffectiveMaxRoundsAtStop: stop.EffectiveMaxRoundsAtStop,
+		BudgetRemainingAtStop:    stop.BudgetRemainingAtStop,
+		StrategyOptions:          stop.StrategyOptions,
+	}
+	contextJSON, err := json.Marshal(ctxPayload)
+	if err != nil {
+		return err
+	}
 	truncInt := 0
 	if findingsTruncated {
 		truncInt = 1
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO card_review_repeat_stops(
  stop_id,request_id,card_id,review_id,prior_review_id,
- result_version,prior_result_version,head_revision,state,fingerprint_version,
- cause_keys_json,cause_summary,matched_findings_json,verified_controls_json,
- gating_count,findings_truncated,
- next_step,block_event_id,created_at,cleared_at,cleared_by,clear_reason
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','','')`,
+ result_version,prior_result_version,head_revision,prior_head_revision,
+ state,fingerprint_version,cause_keys_json,cause_summary,matched_findings_json,
+ verified_controls_json,context_json,gating_count,findings_truncated,
+ next_step,block_event_id,created_at,cleared_at,cleared_by,clear_strategy,clear_reason
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','','','')`,
 		stop.StopID, stop.RequestID, stop.CardID, stop.ReviewID, stop.PriorReviewID,
-		stop.ResultVersion, stop.PriorResultVersion, stop.HeadRevision, domain.CardReviewRepeatStopActive,
-		stop.FingerprintVersion, string(causeKeysJSON), stop.CauseSummary,
-		string(matchedJSON), string(controlsJSON), max(gatingCount, 0), truncInt, stop.NextStep, stop.BlockEventID, stop.CreatedAt,
+		stop.ResultVersion, stop.PriorResultVersion, stop.HeadRevision, stop.PriorHeadRevision,
+		domain.CardReviewRepeatStopActive, stop.FingerprintVersion, string(causeKeysJSON), stop.CauseSummary,
+		string(matchedJSON), string(controlsJSON), string(contextJSON), max(gatingCount, 0), truncInt,
+		stop.NextStep, stop.BlockEventID, stop.CreatedAt,
 	)
 	return err
 }
@@ -181,17 +250,32 @@ func techOpFindingsToReviewFindings(opID string, in []domain.TechOpFinding) []do
 	}
 	out := make([]domain.RequestReviewFinding, 0, len(in))
 	for i, f := range in {
-		// Preserve missing native title instead of fabricating a fingerprint from
-		// generic body text; ordinary card_reviews leave untitled findings without a cause_key.
+		id := strings.TrimSpace(f.FindingID)
+		if id == "" {
+			id = fmt.Sprintf("%s:f%d", opID, i+1)
+		}
+		body := f.Body
+		if body == "" {
+			body = f.Message
+		}
+		sources := slices.Clone(f.Sources)
+		if sources == nil {
+			sources = []string{}
+		}
+		lenses := slices.Clone(f.Lenses)
+		if lenses == nil {
+			lenses = []string{}
+		}
 		out = append(out, domain.RequestReviewFinding{
-			ID:       fmt.Sprintf("%s:f%d", opID, i+1),
+			ID:       id,
 			File:     f.File,
 			Line:     f.Line,
 			Severity: f.Severity,
 			Title:    strings.TrimSpace(f.Title),
-			Body:     f.Message,
-			Sources:  []string{},
-			Lenses:   []string{},
+			Body:     body,
+			Reason:   f.Reason,
+			Sources:  sources,
+			Lenses:   lenses,
 		})
 	}
 	return out
@@ -328,7 +412,14 @@ func candidateReviewOpToCardReviewTx(ctx context.Context, tx *sql.Tx, op domain.
 		if findings[i].Severity == "critical" || findings[i].Severity == "major" {
 			gating++
 		}
-		if findings[i].CauseKey == "" {
+		ev := domain.ExtractFindingCauseEvidence(findings[i])
+		if v2Key, v2Ver := domain.ComputeFindingCauseKeyV2(ev.Criterion, ev.Mechanism, ev.Effect); v2Key != "" {
+			findings[i].CauseKey = v2Key
+			findings[i].FingerprintVersion = v2Ver
+			findings[i].Criterion = ev.Criterion
+			findings[i].Mechanism = ev.Mechanism
+			findings[i].Effect = ev.Effect
+		} else if ev.Criterion == "" && ev.Mechanism == "" && ev.Effect == "" {
 			findings[i].CauseKey, findings[i].FingerprintVersion = domain.ComputeFindingCauseKeyV1(findings[i].File, findings[i].Title)
 		}
 	}
@@ -403,6 +494,10 @@ func loadCandidateRepeatStopAsCardReviewTx(ctx context.Context, tx *sql.Tx, requ
 			priorTimeline = append(priorTimeline, prev)
 		}
 	}
+	coordLinks, err := loadCardReworkCauseLinksTx(ctx, tx, requestID, stop.CardID, op.CardVersion)
+	if err != nil {
+		return domain.CardReview{}, false, err
+	}
 	rv.ResultVersion = stop.ResultVersion
 	rv.Scope = domain.CardReviewScopeTask
 	rv.Profile = op.ProfileName
@@ -419,7 +514,8 @@ func loadCandidateRepeatStopAsCardReviewTx(ctx context.Context, tx *sql.Tx, requ
 		rv.GatingCount = gatingCount
 	}
 	rv.FindingsTruncated = findingsTruncated
-	domain.AnnotateCardReview(&rv, priorTimeline)
+	domain.AnnotateCardReviewWithLinks(&rv, priorTimeline, coordLinks)
+	restoreLegacyV51CandidateStopLineage(&rv, stop)
 	rv.StopReason = fmt.Sprintf("stopped after 2 consecutive failed reviews for repeated cause (%s); explicit owner repeat-stop clear required", stop.CauseSummary)
 	rv.Diagnostic = &domain.RequestReviewDiagnostic{
 		Category:   domain.RequestReviewDiagnosticCodeFindings,
@@ -428,6 +524,75 @@ func loadCandidateRepeatStopAsCardReviewTx(ctx context.Context, tx *sql.Tx, requ
 		NextStep:   stop.NextStep,
 	}
 	return rv, true, nil
+}
+
+func syncLegacyV51CauseGroups(rv *domain.CardReview, stop domain.CardReviewRepeatStop, restoredPriorByID map[string]string, causeKeySet map[string]bool) {
+	for i := range rv.CauseGroups {
+		g := &rv.CauseGroups[i]
+		matched := g.CauseKey != "" && causeKeySet[g.CauseKey]
+		for _, fid := range g.FindingIDs {
+			if priorID, ok := restoredPriorByID[fid]; ok {
+				matched = true
+				if priorID != "" && !slices.Contains(g.PriorFindingIDs, priorID) {
+					g.PriorFindingIDs = append(g.PriorFindingIDs, priorID)
+				}
+			}
+		}
+		if matched {
+			g.Lineage = domain.FindingLineageRepeated
+			if g.FingerprintVersion == "" {
+				g.FingerprintVersion = stop.FingerprintVersion
+			}
+		}
+	}
+}
+
+func restoreLegacyV51CandidateStopLineage(rv *domain.CardReview, stop domain.CardReviewRepeatStop) {
+	if rv == nil || stop.FingerprintVersion != domain.FindingFingerprintVersionV1 {
+		return
+	}
+	matchByFindingID := make(map[string]domain.CardReviewRepeatFindingMatch, len(stop.MatchedFindings))
+	matchByCauseKey := make(map[string]domain.CardReviewRepeatFindingMatch, len(stop.MatchedFindings))
+	for _, m := range stop.MatchedFindings {
+		if m.FindingID != "" {
+			matchByFindingID[m.FindingID] = m
+		}
+		if m.CauseKey != "" {
+			matchByCauseKey[m.CauseKey] = m
+		}
+	}
+	causeKeySet := make(map[string]bool, len(stop.CauseKeys))
+	for _, k := range stop.CauseKeys {
+		causeKeySet[k] = true
+	}
+	restoredPriorByID := make(map[string]string, len(rv.Findings))
+	for i := range rv.Findings {
+		f := &rv.Findings[i]
+		if f.Lineage == domain.FindingLineageRepeated {
+			restoredPriorByID[f.ID] = f.PriorFindingID
+			continue
+		}
+		if m, ok := matchByFindingID[f.ID]; ok {
+			f.Lineage = domain.FindingLineageRepeated
+			f.PriorReviewID = stop.PriorReviewID
+			f.PriorFindingID = m.PriorFindingID
+			restoredPriorByID[f.ID] = m.PriorFindingID
+			continue
+		}
+		if m, ok := matchByCauseKey[f.CauseKey]; ok {
+			f.Lineage = domain.FindingLineageRepeated
+			f.PriorReviewID = stop.PriorReviewID
+			f.PriorFindingID = m.PriorFindingID
+			restoredPriorByID[f.ID] = m.PriorFindingID
+			continue
+		}
+		if f.CauseKey != "" && causeKeySet[f.CauseKey] {
+			f.Lineage = domain.FindingLineageRepeated
+			f.PriorReviewID = stop.PriorReviewID
+			restoredPriorByID[f.ID] = ""
+		}
+	}
+	syncLegacyV51CauseGroups(rv, stop, restoredPriorByID, causeKeySet)
 }
 
 func loadCardResultBaseRevisionForRepeatStopTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, resultVersion int64) (string, error) {
@@ -449,6 +614,146 @@ func loadCardResultBaseRevisionForRepeatStopTx(ctx context.Context, tx *sql.Tx, 
 	return "", nil
 }
 
+func buildRepeatStopWhatChangedTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	requestID, cardID string,
+	priorResultVer, curResultVer int64,
+) ([]domain.CardReviewVersionChange, error) {
+	var changes []domain.CardReviewVersionChange
+	if priorRes, ok, err := loadCardResultByVersionTx(ctx, tx, requestID, cardID, priorResultVer); err != nil {
+		return nil, err
+	} else if ok {
+		changes = append(changes, domain.CardReviewVersionChange{
+			Source:   "card_result_prior",
+			Version:  priorRes.ResultVersion,
+			Revision: priorRes.HeadRevision,
+			Summary:  priorRes.Summary,
+			Evidence: priorRes.Evidence,
+		})
+	}
+	// Load the latest rework transition reason between versions from request_transitions.
+	var reworkRaw []byte
+	err := tx.QueryRowContext(ctx, `SELECT record FROM request_transitions
+ WHERE request_id=? AND card_id=? AND json_extract(record,'$.action')='rework'
+ ORDER BY rowid DESC LIMIT 1`, requestID, cardID).Scan(&reworkRaw)
+	if err == nil {
+		var tr domain.CardTransition
+		if uErr := json.Unmarshal(reworkRaw, &tr); uErr == nil && strings.TrimSpace(tr.Reason) != "" {
+			changes = append(changes, domain.CardReviewVersionChange{
+				Source:  "rework_transition",
+				Version: tr.Version,
+				Summary: strings.TrimSpace(tr.Reason),
+			})
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if curRes, ok, err := loadCardResultByVersionTx(ctx, tx, requestID, cardID, curResultVer); err != nil {
+		return nil, err
+	} else if ok {
+		changes = append(changes, domain.CardReviewVersionChange{
+			Source:   "card_result_current",
+			Version:  curRes.ResultVersion,
+			Revision: curRes.HeadRevision,
+			Summary:  curRes.Summary,
+			Evidence: curRes.Evidence,
+		})
+	}
+	return changes, nil
+}
+
+func buildRepeatStopStrategyOptions(card domain.RequestCard) []domain.CardReviewRepeatStrategyOption {
+	hasManualFallback := card.Spec != nil && strings.TrimSpace(card.Spec.ManualFallback) != ""
+	narrowOpt := domain.CardReviewRepeatStrategyOption{
+		Strategy:  domain.RepeatClearStrategyNarrowToManualFallback,
+		Available: hasManualFallback,
+		Summary:   "Narrow automation strictly to the already-declared TaskSpec.manual_fallback scenario (preserves checks, manual-path usability requirements, and revmux gate).",
+	}
+	if !hasManualFallback {
+		narrowOpt.UnavailableReason = "TaskSpec.manual_fallback is not declared on this card; cannot narrow without an agreed manual fallback contract"
+	}
+	return []domain.CardReviewRepeatStrategyOption{
+		{
+			Strategy:  domain.RepeatClearStrategyReworkNewApproach,
+			Available: true,
+			Summary:   "Continue with a different technical approach fixing the violated invariant within the existing TaskSpec (no scope or budget change).",
+		},
+		narrowOpt,
+	}
+}
+
+func buildCardReviewRepeatStopRecordTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	requestID, cardID, reviewID string,
+	resultVersion int64,
+	headRevision string,
+	match *domain.CardReviewRepeatMatch,
+	controls []domain.ReviewContractCheckFact,
+	consumedRounds, effectiveMax int,
+	blockEventID, now string,
+) (domain.CardReviewRepeatStop, error) {
+	card, err := requestRecord[domain.RequestCard](tx.QueryRowContext(ctx,
+		`SELECT record FROM request_cards WHERE request_id=? AND id=?`, requestID, cardID))
+	if err != nil {
+		return domain.CardReviewRepeatStop{}, err
+	}
+	whatChanged, err := buildRepeatStopWhatChangedTx(ctx, tx, requestID, cardID, match.PriorResultVersion, resultVersion)
+	if err != nil {
+		return domain.CardReviewRepeatStop{}, err
+	}
+	remaining := max(0, effectiveMax-consumedRounds)
+	return domain.CardReviewRepeatStop{
+		StopID:                   uuid.NewV4().String(),
+		RequestID:                requestID,
+		CardID:                   cardID,
+		ReviewID:                 reviewID,
+		PriorReviewID:            match.PriorReviewID,
+		ResultVersion:            resultVersion,
+		PriorResultVersion:       match.PriorResultVersion,
+		HeadRevision:             headRevision,
+		PriorHeadRevision:        match.PriorHeadRevision,
+		State:                    domain.CardReviewRepeatStopActive,
+		FingerprintVersion:       match.FingerprintVersion,
+		ProofBasis:               match.ProofBasis,
+		CauseKeys:                match.CauseKeys,
+		CauseSummary:             match.CauseSummary,
+		Criterion:                match.Criterion,
+		Mechanism:                match.Mechanism,
+		Effect:                   match.Effect,
+		ControlCase:              match.ControlCase,
+		Counterexample:           match.Counterexample,
+		WhatChanged:              whatChanged,
+		RemainingRoundsAtStop:    remaining,
+		EffectiveMaxRoundsAtStop: effectiveMax,
+		BudgetRemainingAtStop:    remaining > 0,
+		StrategyOptions:          buildRepeatStopStrategyOptions(card),
+		MatchedFindings:          match.MatchedFindings,
+		VerifiedControls:         controls,
+		NextStep:                 "owner_review_repeat_stop",
+		BlockEventID:             blockEventID,
+		CreatedAt:                now,
+	}, nil
+}
+
+func canTriggerCandidateRepeatStopTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID string, op domain.RequestTechOp) (bool, error) {
+	if !req.UsesTaskResult() || !req.UsesMVPReviewPolicy() || !isVerifiedFailedCandidateReviewOp(op) {
+		return false, nil
+	}
+	if pause, err := loadActiveCardReviewPauseTx(ctx, tx, cardID); err != nil {
+		return false, err
+	} else if pause != nil && pause.Mode == domain.ReviewPauseModePaused {
+		return false, nil
+	}
+	if activeStop, err := loadActiveCardReviewRepeatStopTx(ctx, tx, cardID); err != nil {
+		return false, err
+	} else if activeStop != nil {
+		return false, nil
+	}
+	return true, nil
+}
+
 func maybeStopCandidateReviewForRepeatCauseTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -458,10 +763,12 @@ func maybeStopCandidateReviewForRepeatCauseTx(
 	op domain.RequestTechOp,
 	nativeGatingCount int,
 	findingsTruncated bool,
+	baseMaxRounds int,
 	now string,
 ) (bool, error) {
-	if !req.UsesTaskResult() || !req.UsesMVPReviewPolicy() || !isVerifiedFailedCandidateReviewOp(op) {
-		return false, nil
+	eligible, err := canTriggerCandidateRepeatStopTx(ctx, tx, req, card.ID, op)
+	if err != nil || !eligible {
+		return false, err
 	}
 	cur, ok, err := candidateReviewOpToCardReviewTx(ctx, tx, op)
 	if err != nil || !ok {
@@ -471,7 +778,11 @@ func maybeStopCandidateReviewForRepeatCauseTx(
 	if err != nil {
 		return false, err
 	}
-	match := domain.AnnotateCardReview(&cur, priorTimeline)
+	coordLinks, err := loadCardReworkCauseLinksTx(ctx, tx, req.ID, card.ID, op.CardVersion)
+	if err != nil {
+		return false, err
+	}
+	match := domain.AnnotateCardReviewWithLinks(&cur, priorTimeline, coordLinks)
 	if match == nil {
 		return false, nil
 	}
@@ -482,40 +793,32 @@ func maybeStopCandidateReviewForRepeatCauseTx(
 	if controls == nil {
 		controls = []domain.ReviewContractCheckFact{}
 	}
-	stopID := uuid.NewV4().String()
-	const nextStep = "owner_review_repeat_stop"
-	notice := fmt.Sprintf("Card %s candidate_review (%s, result v%d, rev %s) stopped after 2 consecutive failed returns for repeated cause: %s (stop_id=%s). Verified controls: %d. Next step: owner inspect review-budget --card %s and run review-repeat-clear after deciding scope/direction.",
-		card.ID, op.ID, cur.ResultVersion, shortRev(op.Revision), match.CauseSummary, stopID, len(controls), card.ID)
-	if err := blockCardReviewAssignmentTx(ctx, tx, req.ID, card.ID); err != nil {
+	consumed, err := countCardUsedReviewRoundsTx(ctx, tx, req.ID, card.ID)
+	if err != nil {
 		return false, err
 	}
-	if err := postReviewOwnerNotice(ctx, tx, req.ID, now, notice); err != nil {
+	effectiveMax, err := effectiveCardReviewMaxRoundsTx(ctx, tx, card.ID, normalizeReviewMaxRounds(baseMaxRounds))
+	if err != nil {
+		return false, err
+	}
+	if err := blockCardReviewAssignmentTx(ctx, tx, req.ID, card.ID); err != nil {
 		return false, err
 	}
 	eventID, err := insertCardReviewBlockedEventTx(ctx, tx, clients, req.ID, req.ProjectID, card.ID, cur.ResultVersion, now, op.ID, domain.RequestReviewFailed, card.ID)
 	if err != nil {
 		return false, err
 	}
+	stopRec, err := buildCardReviewRepeatStopRecordTx(ctx, tx, req.ID, card.ID, op.ID, cur.ResultVersion, op.Revision, match, controls, consumed, effectiveMax, eventID, now)
+	if err != nil {
+		return false, err
+	}
+	notice := fmt.Sprintf("Card %s candidate_review (%s, result v%d, rev %s) stopped after 2 consecutive failed returns for repeated cause: %s (stop_id=%s, rounds=%d/%d, remaining=%d). Verified controls: %d. Next step: owner inspect review-budget --card %s and run review-repeat-clear --strategy <rework_new_approach|narrow_to_manual_fallback> after deciding direction.",
+		card.ID, op.ID, cur.ResultVersion, shortRev(op.Revision), match.CauseSummary, stopRec.StopID, consumed, effectiveMax, stopRec.RemainingRoundsAtStop, len(controls), card.ID)
+	if err := postReviewOwnerNotice(ctx, tx, req.ID, now, notice); err != nil {
+		return false, err
+	}
 	gatingCount := max(nativeGatingCount, cur.GatingCount)
-	if err := insertCardReviewRepeatStopTx(ctx, tx, domain.CardReviewRepeatStop{
-		StopID:             stopID,
-		RequestID:          req.ID,
-		CardID:             card.ID,
-		ReviewID:           op.ID,
-		PriorReviewID:      match.PriorReviewID,
-		ResultVersion:      cur.ResultVersion,
-		PriorResultVersion: match.PriorResultVersion,
-		HeadRevision:       op.Revision,
-		State:              domain.CardReviewRepeatStopActive,
-		FingerprintVersion: match.FingerprintVersion,
-		CauseKeys:          match.CauseKeys,
-		CauseSummary:       match.CauseSummary,
-		MatchedFindings:    match.MatchedFindings,
-		VerifiedControls:   controls,
-		NextStep:           nextStep,
-		BlockEventID:       eventID,
-		CreatedAt:          now,
-	}, gatingCount, findingsTruncated); err != nil {
+	if err := insertCardReviewRepeatStopTx(ctx, tx, stopRec, gatingCount, findingsTruncated); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -527,6 +830,7 @@ func stopCardReviewForRepeatCauseTx(
 	clients *domain.CallbackClientRegistry,
 	rv *domain.CardReview,
 	match *domain.CardReviewRepeatMatch,
+	consumedRounds, effectiveMax int,
 	now string,
 ) error {
 	controls, err := loadReviewContractChecksTx(ctx, tx, rv.RequestID, rv.CardID, rv.ResultVersion, rv.HeadRevision)
@@ -536,38 +840,29 @@ func stopCardReviewForRepeatCauseTx(
 	if controls == nil {
 		controls = []domain.ReviewContractCheckFact{}
 	}
-	stopID := uuid.NewV4().String()
 	const nextStep = "owner_review_repeat_stop"
-	rv.StopReason = fmt.Sprintf("stopped after 2 consecutive failed reviews for repeated cause (%s); explicit owner repeat-stop clear required", match.CauseSummary)
+	if consumedRounds >= effectiveMax {
+		rv.StopReason = fmt.Sprintf("review round limit (%d) reached and stopped after 2 consecutive failed reviews for repeated cause (%s); explicit owner repeat-stop clear required", effectiveMax, match.CauseSummary)
+	} else {
+		rv.StopReason = fmt.Sprintf("stopped after 2 consecutive failed reviews for repeated cause (%s); explicit owner repeat-stop clear required", match.CauseSummary)
+	}
 	if rv.Diagnostic != nil {
 		rv.Diagnostic.ReasonCode = "repeat_cause_stopped"
 		rv.Diagnostic.NextStep = nextStep
 	}
-	notice := fmt.Sprintf("Card %s review round %d (%s, result v%d, rev %s) stopped after 2 consecutive failed returns for repeated cause: %s (stop_id=%s). Verified controls: %d. Next step: owner inspect review-budget --card %s and run review-repeat-clear after deciding scope/direction.",
-		rv.CardID, rv.Round, rv.ID, rv.ResultVersion, shortRev(rv.HeadRevision), match.CauseSummary, stopID, len(controls), rv.CardID)
+	remaining := max(0, effectiveMax-consumedRounds)
+	stopRec, err := buildCardReviewRepeatStopRecordTx(ctx, tx, rv.RequestID, rv.CardID, rv.ID, rv.ResultVersion, rv.HeadRevision, match, controls, consumedRounds, effectiveMax, "", now)
+	if err != nil {
+		return err
+	}
+	notice := fmt.Sprintf("Card %s review round %d (%s, result v%d, rev %s) stopped after 2 consecutive failed returns for repeated cause: %s (stop_id=%s, rounds=%d/%d, remaining=%d). Verified controls: %d. Next step: owner inspect review-budget --card %s and run review-repeat-clear --strategy <rework_new_approach|narrow_to_manual_fallback> after deciding direction.",
+		rv.CardID, rv.Round, rv.ID, rv.ResultVersion, shortRev(rv.HeadRevision), match.CauseSummary, stopRec.StopID, consumedRounds, effectiveMax, remaining, len(controls), rv.CardID)
 	eventID, err := stopCardReviewRoundTx(ctx, tx, clients, rv, now, notice, domain.RequestReviewFailed)
 	if err != nil {
 		return err
 	}
-	return insertCardReviewRepeatStopTx(ctx, tx, domain.CardReviewRepeatStop{
-		StopID:             stopID,
-		RequestID:          rv.RequestID,
-		CardID:             rv.CardID,
-		ReviewID:           rv.ID,
-		PriorReviewID:      match.PriorReviewID,
-		ResultVersion:      rv.ResultVersion,
-		PriorResultVersion: match.PriorResultVersion,
-		HeadRevision:       rv.HeadRevision,
-		State:              domain.CardReviewRepeatStopActive,
-		FingerprintVersion: match.FingerprintVersion,
-		CauseKeys:          match.CauseKeys,
-		CauseSummary:       match.CauseSummary,
-		MatchedFindings:    match.MatchedFindings,
-		VerifiedControls:   controls,
-		NextStep:           nextStep,
-		BlockEventID:       eventID,
-		CreatedAt:          now,
-	}, rv.GatingCount, rv.FindingsTruncated)
+	stopRec.BlockEventID = eventID
+	return insertCardReviewRepeatStopTx(ctx, tx, stopRec, rv.GatingCount, rv.FindingsTruncated)
 }
 
 func (t *requestTx) validateCardReviewRepeatClearBasicArgs(in RequestInput) error {
@@ -582,6 +877,9 @@ func (t *requestTx) validateCardReviewRepeatClearBasicArgs(in RequestInput) erro
 	}
 	if !observerUUID(in.ExpectedStopID) || !observerUUID(in.ExpectedReviewID) || !observerUUID(in.ExpectedBlockEventID) || in.ExpectedResultVersion < 1 || !validResultText(in.Reason, 4096, true) {
 		return domain.Invalid("canonical expected_stop_id, expected_review_id, expected_block_event_id, positive expected_result_version, and reason required")
+	}
+	if !domain.ValidRepeatClearStrategy(in.Strategy) {
+		return domain.Invalid("explicit strategy required (rework_new_approach or narrow_to_manual_fallback)")
 	}
 	return t.checkCardActiveWorkflowFencesTx(t.CardID)
 }
@@ -615,6 +913,15 @@ func (t *requestTx) validateCardReviewRepeatClearInputs(in RequestInput) (*domai
 	if err := t.validateCardReviewRepeatClearBasicArgs(in); err != nil {
 		return nil, "", err
 	}
+	if in.Strategy == domain.RepeatClearStrategyNarrowToManualFallback {
+		card, err := t.card(t.CardID)
+		if err != nil {
+			return nil, "", err
+		}
+		if card.Spec == nil || strings.TrimSpace(card.Spec.ManualFallback) == "" {
+			return nil, "", domain.Conflict("narrow_to_manual_fallback requires an explicitly declared TaskSpec.manual_fallback on this card")
+		}
+	}
 	stop, err := loadActiveCardReviewRepeatStopTx(t.ctx, t.tx, t.CardID)
 	if err != nil {
 		return nil, "", err
@@ -640,17 +947,18 @@ func (t *requestTx) validateCardReviewRepeatClearInputs(in RequestInput) (*domai
 
 // clearCardReviewRepeatStop explicitly clears an active repeat-cause stop on a
 // task_result_v1 card (CAS on stop_id, review_id, result_version, block_event_id,
-// and reason) without spending a +1 review grant, without launching a review,
-// and without accepting the card.
+// explicit strategy, and reason) without spending a +1 review grant, without
+// launching a review, and without accepting the card.
 func (t *requestTx) clearCardReviewRepeatStop(in RequestInput, guard *RequestCommitGuard) (domain.CardReviewRepeatClearResult, error) {
 	stop, activeBlockID, err := t.validateCardReviewRepeatClearInputs(in)
 	if err != nil {
 		return domain.CardReviewRepeatClearResult{}, err
 	}
 	reason := strings.TrimSpace(in.Reason)
+	strategy := in.Strategy
 	res, err := t.tx.ExecContext(t.ctx, `UPDATE card_review_repeat_stops
- SET state='cleared', cleared_at=?, cleared_by='owner', clear_reason=?
- WHERE stop_id=? AND card_id=? AND state='active'`, t.now, reason, stop.StopID, t.CardID)
+ SET state='cleared', cleared_at=?, cleared_by='owner', clear_strategy=?, clear_reason=?
+ WHERE stop_id=? AND card_id=? AND state='active'`, t.now, strategy, reason, stop.StopID, t.CardID)
 	if err != nil {
 		return domain.CardReviewRepeatClearResult{}, err
 	}
@@ -665,8 +973,12 @@ func (t *requestTx) clearCardReviewRepeatStop(in RequestInput, guard *RequestCom
 			return domain.CardReviewRepeatClearResult{}, err
 		}
 	}
-	notice := fmt.Sprintf("Owner cleared card %s repeat-cause review stop (stop_id=%s, review=%s, result v%d): %s. Proceed with rework and a new revision (no extra grant spent, result not accepted).",
-		t.CardID, stop.StopID, stop.ReviewID, stop.ResultVersion, reason)
+	strategyNote := "Proceed with rework using a new technical approach and submit a new revision (no extra grant spent, result not accepted)."
+	if strategy == domain.RepeatClearStrategyNarrowToManualFallback {
+		strategyNote = "Narrow automation strictly to the agreed TaskSpec.manual_fallback scenario and submit a new verified revision (manual path must remain usable and revmux/acceptance checks still apply; no extra grant spent, result not accepted)."
+	}
+	notice := fmt.Sprintf("Owner cleared card %s repeat-cause review stop (stop_id=%s, review=%s, result v%d, strategy=%s): %s. %s",
+		t.CardID, stop.StopID, stop.ReviewID, stop.ResultVersion, strategy, reason, strategyNote)
 	if err := postReviewContinueNotice(t.ctx, t.tx, t.RequestID, t.now, notice, activeBlockID != ""); err != nil {
 		return domain.CardReviewRepeatClearResult{}, err
 	}
@@ -676,6 +988,7 @@ func (t *requestTx) clearCardReviewRepeatStop(in RequestInput, guard *RequestCom
 	stop.State = domain.CardReviewRepeatStopCleared
 	stop.ClearedAt = t.now
 	stop.ClearedBy = domain.RequestOwner
+	stop.ClearStrategy = strategy
 	stop.ClearReason = reason
 
 	var policy *ReviewPolicy

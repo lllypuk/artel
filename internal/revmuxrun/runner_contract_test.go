@@ -182,6 +182,9 @@ func TestBuildGoalMarkdownPreservesLongCyrillicTaskSpecAndDistinctCardVersions(t
 	tailCondition := "ОБЯЗАТЕЛЬНОЕ_УСЛОВИЕ_В_КОНЦЕ: не терять права доступа."
 	// ~3500 Cyrillic runes (> 7000 UTF-8 bytes) — well within domain 4096-rune limit.
 	longCriteria := strings.Repeat("Проверка бизнес-инварианта договора. ", 90) + tailCondition
+	longCyrCriterion := "критерий_подтверждённой_недостачи_только_при_однозначном_серийном_номере_без_автоподтверждения_спорных_строк_ХВОСТ_КРИТЕРИЯ"
+	longCyrMechanism := "механизм_токенизации_серийных_номеров_в_строках_оборудования_при_смешанных_разделителях_и_описаниях_ХВОСТ_МЕХАНИЗМА"
+	longCyrEffect := "эффект_ложного_подтверждения_недостачи_в_запросе_инженеру_вместо_маршрутизации_на_ручную_проверку_ХВОСТ_ЭФФЕКТА"
 	in := RunInput{
 		RequestID:    "11111111-1111-4111-8111-111111111111",
 		BaseRevision: strings.Repeat("a", 40),
@@ -202,11 +205,24 @@ func TestBuildGoalMarkdownPreservesLongCyrillicTaskSpecAndDistinctCardVersions(t
 				AcceptanceCriteria: longCriteria,
 				VerificationMethod: "go test ./...",
 			},
+			PriorRounds: []domain.ReviewContractPriorRound{{
+				ReviewID: "33333333-3333-4333-8333-333333333333", Round: 1, ResultVersion: 1,
+				HeadRevision: strings.Repeat("c", 40), State: domain.RequestReviewFailed, GatingCount: 1,
+				Findings: []domain.ReviewContractPriorFinding{{
+					ID: "f-cyr-1", File: "shortage.go", Severity: "major", Title: "Нарушение правила",
+					Criterion: longCyrCriterion, Mechanism: longCyrMechanism, Effect: longCyrEffect,
+				}},
+			}},
 		},
 	}
 	got := string(buildGoalMarkdown(in))
 	if !strings.Contains(got, tailCondition) {
 		t.Fatalf("long Cyrillic acceptance_criteria tail was truncated in goal.md (len=%d bytes)", len(longCriteria))
+	}
+	for _, want := range []string{"ХВОСТ_КРИТЕРИЯ", "ХВОСТ_МЕХАНИЗМА", "ХВОСТ_ЭФФЕКТА"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("long Cyrillic prior-round cause field truncated in goal.md (missing %q):\n%s", want, got)
+		}
 	}
 	if !strings.Contains(got, "- Card version: `4`") || !strings.Contains(got, "- Result version: `v1` (submitted at card version `3`)") {
 		t.Fatalf("expected separate CardVersion=4 and ResultCardVersion=3 in goal.md:\n%s", got)

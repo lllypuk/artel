@@ -76,6 +76,8 @@ type RequestInput struct {
 	ExpectedPauseID        string                       `json:"expected_pause_id,omitempty"`
 	ExpectedStopID         string                       `json:"expected_stop_id,omitempty"`
 	ExpectedResultVersion  int64                        `json:"expected_result_version,omitempty"`
+	Strategy               string                       `json:"strategy,omitempty"`
+	CauseLink              *domain.CardReworkCauseLink  `json:"cause_link,omitempty"`
 	Mode                   string                       `json:"mode,omitempty"`
 	DecisionID             string                       `json:"decision_id,omitempty"`
 	ReviewID               string                       `json:"review_id,omitempty"`
@@ -323,6 +325,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('request_workspaces') WHERE name=?"
 	case "request_numbers":
 		query = "SELECT count(*) FROM pragma_table_info('request_numbers') WHERE name=?"
+	case "card_review_repeat_stops":
+		query = "SELECT count(*) FROM pragma_table_info('card_review_repeat_stops') WHERE name=?"
 	default:
 		return false, errors.New("unknown table")
 	}

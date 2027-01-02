@@ -1754,6 +1754,11 @@ func applyTechOpOutcomeTx(
 			}
 			return blockTechOpParticipantTx(ctx, tx, clients, req, op, msg, now)
 		}
+		if stopped, err := maybeStopCandidateReviewForRepeatCauseTx(ctx, tx, clients, req, card, op, fin.GatingCount, fin.FindingsTruncated, policy.MaxReviewRounds, now); err != nil {
+			return err
+		} else if stopped {
+			return nil
+		}
 		canRework, limitMsg, err := canAutoReworkAfterTechOpTx(ctx, tx, req, card.ID, op.Kind, policy)
 		if err != nil {
 			return err
@@ -1764,11 +1769,6 @@ func applyTechOpOutcomeTx(
 				return err
 			}
 			return blockTechOpParticipantTx(ctx, tx, clients, req, op, msg, now)
-		}
-		if stopped, err := maybeStopCandidateReviewForRepeatCauseTx(ctx, tx, clients, req, card, op, fin.GatingCount, fin.FindingsTruncated, now); err != nil {
-			return err
-		} else if stopped {
-			return nil
 		}
 		return autoReworkCardAfterTechOpTx(ctx, tx, clients, req, card, op, now)
 

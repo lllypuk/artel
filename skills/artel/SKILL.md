@@ -63,19 +63,20 @@ Enforce these rules without exception:
 
 ## Release & Compatibility Facts
 
-- **Current pure-Go release (`v0.9.2`, SQLite schema v51):** installs 4 pure-Go binaries
+- **Current pure-Go release (`v0.9.3`, SQLite schema v52):** installs 4 pure-Go binaries
   (`artel`, `arteld`, `artelctl`, `arteltui`) with zero Node/Pi build dependencies.
-  - All 4 binaries report matching `--version` (e.g. `artelctl 0.9.2`).
+  - All 4 binaries report matching `--version` (e.g. `artelctl 0.9.3`).
   - New `coordinator`-mode requests default to **`task_result_v1`** (per-task isolated Git
     worktrees/branches `artel/task/<card-id>`, immutable `card_results`, per-card mandatory
     `revmux` review budgets/continuations/pauses, optional explicit `--review-policy mvp` with
-    server-persisted `TaskSpec` contracts, finding annotations, and per-card repeat-cause
-    auto-stops cleared via `review-repeat-clear`, per-card checks & MR publication boundaries,
-    and optional non-Git `workspace_mode: none` / `deliverable_kind: artifact` tasks).
+    server-persisted `TaskSpec` contracts, grounded `v2` repeat-cause detection & intra-round
+    grouping, and per-card repeat-cause auto-stops cleared via `review-repeat-clear --strategy`,
+    per-card checks & MR publication boundaries, and optional non-Git `workspace_mode: none` /
+    `deliverable_kind: artifact` tasks).
     `execution_mode: direct`, explicit `--protocol review_flow_v1`, and pre-v0.9.0 requests keep
     `review_flow_v1` unchanged.
-  - Existing v50 SQLite databases upgrade non-destructively in place to v51 without `DROP TABLE`;
-    pre-v51 binaries fail closed on v51 databases, so upgrade all 4 binaries together.
+  - Existing v51 SQLite databases upgrade non-destructively in place to v52 without `DROP TABLE`;
+    pre-v52 binaries fail closed on v52 databases, so upgrade all 4 binaries together.
   - If upgrading from pre-v0.8.6, remove any legacy `--observer-socket` flag from `arteld` startup
     commands (`install.sh --restart` strips it automatically).
   - `GET /v1/snapshot` returns `{instance_id, event_seq, projects}` (legacy `tasks`/`queues`,
@@ -119,7 +120,7 @@ expected `--version`, backs up existing binaries into `${XDG_DATA_HOME:-$HOME/.l
 and swaps binaries atomically without `sudo`.
 
 ```sh
-# Install latest published GitHub release (or pin --version v0.9.2):
+# Install latest published GitHub release (or pin --version v0.9.3):
 ./install.sh install --json
 
 # Upgrade when arteld is stopped (fail-closed exit 3 if arteld is running):
@@ -130,7 +131,7 @@ and swaps binaries atomically without `sudo`.
 ./install.sh upgrade --restart --yes --json
 
 # Offline / local alternatives:
-./install.sh install --from-tarball /path/to/artel-0.9.2-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
+./install.sh install --from-tarball /path/to/artel-0.9.3-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
 ./install.sh install --from-source /abs/path/to/artel-checkout --json
 ```
 

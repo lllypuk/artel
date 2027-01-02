@@ -191,6 +191,45 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 	}
 
 	switch classification {
+	case domain.BlockCauseReviewRepeatStopped:
+		priorHead := shortRevision(rv.PriorHeadRevision)
+		if priorHead == "" {
+			priorHead = "unknown"
+		}
+		strategies := "rework_new_approach"
+		if len(rv.StrategyOptions) > 0 {
+			strategies = strings.Join(rv.StrategyOptions, ", ")
+		}
+		return domain.BlockRecommendation{
+			AdvisoryOnly:   true,
+			Classification: classification,
+			CauseSummary: fmt.Sprintf(
+				"MVP review repeat-stop triggered on card review %s (v%d head=%s) matching prior review %s (v%d head=%s, basis=%s, gating_count=%d, findings=%d [%s], groups=%d, remaining_rounds=%d/%d).",
+				rv.ReviewID, rv.ResultVersion, head, rv.PriorReviewID, rv.PriorResultVersion, priorHead, rv.RepeatProofBasis,
+				rv.GatingCount, rv.FindingsCount, sevText, rv.CauseGroupsCount, rv.RemainingRounds, rv.EffectiveMaxRounds,
+			),
+			RecommendedAction: domain.BlockActionInspectReviewFindings,
+			ActionSummary: fmt.Sprintf(
+				"Inspect the repeat-stop context via owner review-budget and review details (stop_id=%s, remaining_rounds=%d, available_strategies=[%s]), then choose an explicit strategy on review-repeat-clear. This technical analysis is advisory only and does NOT approve scope/product changes, spend review budget, or clear the stop automatically.",
+				rv.RepeatStopID, rv.RemainingRounds, strategies,
+			),
+			Options: []domain.BlockRecommendationOption{
+				{
+					Label:   "Inspect repeat-stop budget & evidence",
+					Summary: fmt.Sprintf("Run artelctl requests review-budget --request %s%s and artelctl requests review --request %s%s --review %s to inspect criterion, rule, control, counterexample, and what changed.", blockCtx.RequestID, cardFlag, blockCtx.RequestID, cardFlag, rv.ReviewID),
+				},
+				{
+					Label:   "Clear stop with explicit strategy",
+					Summary: fmt.Sprintf("After technical review, owner may run artelctl requests review-repeat-clear --request %s%s with --strategy (%s) and --reason (never bypasses revmux gate or changes product scope).", blockCtx.RequestID, cardFlag, strategies),
+				},
+				{
+					Label:   "Escalate product or scope change to owner",
+					Summary: "If resolving the repeat requires changing TaskSpec, manual_fallback contract, or budget, keep the stop active and request explicit owner approval.",
+				},
+			},
+			EvidenceRefs: refs,
+		}
+
 	case domain.BlockCauseReviewRoundLimitFailed:
 		return domain.BlockRecommendation{
 			AdvisoryOnly:   true,

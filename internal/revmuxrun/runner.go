@@ -683,8 +683,13 @@ func writeTaskContractPolicySection(b *strings.Builder, policy string) {
 		b.WriteString("  2. **Deferred debt** (`minor`, non-gating): follow-up hardening or structural cleanup outside the task's acceptance criteria.\n")
 		b.WriteString("  3. **Recommendation** (`minor`, non-gating): cosmetics, style preferences, or new phrases/scenarios outside the contracted task.\n")
 		b.WriteString("- Distinguish **product code** from **test harness / fixtures**: cosmetics or new wording/scenario suggestions limited to test harnesses outside the contracted scenario must NOT be raised as `critical`/`major` blockers unless they invalidate proof of an acceptance criterion.\n")
-		b.WriteString("- **Manual fallback rule**: cleanly refusing or failing BEFORE any partial state write is acceptable ONLY when the Task Contract explicitly declares a matching `manual_fallback` continuation path; silent partial writes or dropped conditions/rights always block.\n")
-		b.WriteString("- For every finding, explicitly state: (a) the violated criterion, (b) the observed consequence, (c) concrete evidence, and (d) whether it was reproduced or inferred statically.\n")
+		b.WriteString("- **Manual fallback rule**: distinguish violations of the agreed result from demanding extra automation of a case covered by an explicitly declared, working `manual_fallback` path. Keeping an ambiguous/rare case on an allowed, usable manual check with clear operator context and zero partial write is `deferred_debt`/`recommendation` (`minor`, non-gating). An unusable or broken manual path, false auto-confirmation of an ambiguous case, data loss/partial write, dropped conditions/rights, or permission/authz violations ALWAYS block (`critical`/`major`).\n")
+		b.WriteString("- For every blocking finding, explicitly include structured cause lines in `body` (alongside concrete evidence and whether it was reproduced or inferred statically):\n")
+		b.WriteString("  - `Criterion: <stable_criterion_id_or_name>` (bound to the violated Task Contract acceptance criterion)\n")
+		b.WriteString("  - `Mechanism: <violated_rule_or_mechanism>` (stable rule/invariant name; use a DISTINCT mechanism for a different defect even in the same file)\n")
+		b.WriteString("  - `Effect: <observable_invariant_violation>` (verifiable invariant violation, not just one input wording)\n")
+		b.WriteString("  - Optional `Control: <expected_behavior>`, `Counterexample: <failing_input_and_output>`, and `Prior-Finding: <prior_finding_id>` only when continuing a previously reported finding.\n")
+		b.WriteString("  - Reuse the exact `(Criterion, Mechanism, Effect)` from Prior Review Rounds ONLY when the same violated rule/invariant recurs; never collapse distinct defects into one cause.\n")
 	}
 	b.WriteString("\n")
 }
@@ -780,6 +785,15 @@ func writeTaskContractFactsSections(b *strings.Builder, tc *domain.ReviewTaskCon
 					fmt.Fprintf(&fb, "[%s] id=%s file=%s", f.Severity, sanitizeMarkdownLine(f.ID, 64), sanitizeMarkdownLine(f.File, 256))
 					if f.CauseKey != "" {
 						fmt.Fprintf(&fb, " cause_key=%s", sanitizeMarkdownLine(f.CauseKey, 96))
+					}
+					if f.Criterion != "" {
+						fmt.Fprintf(&fb, " criterion=%s", sanitizeMarkdownLine(f.Criterion, 512))
+					}
+					if f.Mechanism != "" {
+						fmt.Fprintf(&fb, " mechanism=%s", sanitizeMarkdownLine(f.Mechanism, 512))
+					}
+					if f.Effect != "" {
+						fmt.Fprintf(&fb, " effect=%s", sanitizeMarkdownLine(f.Effect, 512))
 					}
 					if f.Title != "" {
 						fmt.Fprintf(&fb, " title=%s", sanitizeMarkdownLine(f.Title, 256))

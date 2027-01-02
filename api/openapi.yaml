@@ -897,7 +897,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
     post:
       operationId: clearCardReviewRepeatStop
-      description: Owner explicitly clears an active per-card repeat-cause review stop (CAS on stop_id, review_id, result_version, block_event_id, and reason) without spending a +1 grant, launching a review, or accepting the card.
+      description: Owner explicitly clears an active per-card repeat-cause review stop (CAS on stop_id, review_id, result_version, block_event_id, explicit strategy, and reason) without spending a +1 grant, launching a review, or accepting the card. Strategy is required for all new clears (omitted only on byte-exact replay of pre-v52 idempotency receipts).
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -914,6 +914,7 @@ paths:
                 expected_review_id: {$ref: '#/components/schemas/UUID'}
                 expected_result_version: {type: integer, format: int64, minimum: 1}
                 expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+                strategy: {type: string, enum: [rework_new_approach, narrow_to_manual_fallback]}
                 reason: {type: string}
       responses:
         '200':
@@ -1283,6 +1284,7 @@ paths:
                 evidence: {type: string, maxLength: 8192}
                 artifact_content: {type: string, maxLength: 196608}
                 artifact_media_type: {type: string, maxLength: 128}
+                cause_link: {$ref: '#/components/schemas/CardReworkCauseLink'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -3955,6 +3957,12 @@ components:
         evidence_mode: {type: string, enum: [reproduced, static, unknown]}
         cause_key: {type: string}
         fingerprint_version: {type: string}
+        proof_basis: {type: string, enum: [criterion_mechanism_effect, coordinator_evidence_link]}
+        criterion: {type: string}
+        mechanism: {type: string}
+        effect: {type: string}
+        control_case: {type: string}
+        counterexample: {type: string}
         lineage: {type: string, enum: [new, repeated]}
         prior_review_id: {$ref: '#/components/schemas/UUID'}
         prior_finding_id: {type: string}
@@ -4063,6 +4071,8 @@ components:
         gating_count: {type: integer, minimum: 0}
         sources: {$ref: '#/components/schemas/WorkRequestReviewSources'}
         findings: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewFinding'}}
+        cause_groups: {type: array, items: {$ref: '#/components/schemas/CardReviewCauseGroup'}}
+        uncertain_links: {type: array, items: {$ref: '#/components/schemas/CardReviewUncertainLink'}}
         open_questions: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewOpenQuestion'}}
         findings_truncated: {type: boolean}
         contract_boundary: {$ref: '#/components/schemas/ReviewContractBoundary'}
@@ -6425,6 +6435,7 @@ components:
       enum:
         - review_round_limit_failed
         - review_round_limit_degraded
+        - review_repeat_stopped
         - review_degraded
         - review_error
         - review_interrupted
@@ -6729,6 +6740,19 @@ components:
           additionalProperties: {type: integer, minimum: 0}
         open_questions_count: {type: integer, minimum: 0}
         retry_of: {$ref: '#/components/schemas/UUID'}
+        repeat_stop_active: {type: boolean}
+        repeat_stop_id: {$ref: '#/components/schemas/UUID'}
+        prior_review_id: {$ref: '#/components/schemas/UUID'}
+        result_version: {type: integer, format: int64, minimum: 1}
+        prior_result_version: {type: integer, format: int64, minimum: 1}
+        prior_head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        repeat_proof_basis: {type: string, enum: [criterion_mechanism_effect, coordinator_evidence_link]}
+        remaining_rounds: {type: integer, minimum: 0}
+        effective_max_rounds: {type: integer, minimum: 0}
+        budget_remaining: {type: boolean}
+        matched_findings_count: {type: integer, minimum: 0}
+        cause_groups_count: {type: integer, minimum: 0}
+        strategy_options: {type: array, items: {type: string, enum: [rework_new_approach, narrow_to_manual_fallback]}}
         created_at: {type: string, format: date-time}
         started_at: {type: string, format: date-time}
         finished_at: {type: string, format: date-time}
@@ -7233,10 +7257,15 @@ components:
       additionalProperties: false
       required: [message]
       properties:
+        finding_id: {type: string}
         severity: {type: string}
         file: {type: string}
         line: {type: integer, minimum: 0}
         title: {type: string}
+        body: {type: string}
+        reason: {type: string}
+        sources: {type: array, items: {type: string}}
+        lenses: {type: array, items: {type: string}}
         message: {type: string}
     RequestTechOp:
       type: object
@@ -7612,6 +7641,8 @@ components:
         gating_count: {type: integer, minimum: 0}
         sources: {$ref: '#/components/schemas/WorkRequestReviewSources'}
         findings: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewFinding'}}
+        cause_groups: {type: array, items: {$ref: '#/components/schemas/CardReviewCauseGroup'}}
+        uncertain_links: {type: array, items: {$ref: '#/components/schemas/CardReviewUncertainLink'}}
         open_questions: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewOpenQuestion'}}
         findings_truncated: {type: boolean}
         contract_boundary: {$ref: '#/components/schemas/ReviewContractBoundary'}
@@ -7745,16 +7776,86 @@ components:
         exit_code: {type: integer, nullable: true}
         summary: {type: string}
         revision: {type: string}
+    CardReworkCauseLink:
+      type: object
+      additionalProperties: false
+      required: [prior_review_id, prior_finding_id, criterion, mechanism]
+      properties:
+        prior_review_id: {$ref: '#/components/schemas/UUID'}
+        prior_finding_id: {type: string, minLength: 1, maxLength: 200}
+        criterion: {type: string, minLength: 1, maxLength: 512}
+        mechanism: {type: string, minLength: 1, maxLength: 512}
+        effect: {type: string, maxLength: 512}
+        card_version: {type: integer, format: int64, minimum: 1}
+        linked_at: {type: string, format: date-time}
+    CardReviewCauseGroup:
+      type: object
+      additionalProperties: false
+      required: [lineage, finding_ids]
+      properties:
+        cause_key: {type: string}
+        fingerprint_version: {type: string}
+        proof_basis: {type: string, enum: [criterion_mechanism_effect, coordinator_evidence_link]}
+        criterion: {type: string}
+        mechanism: {type: string}
+        effect: {type: string}
+        lineage: {type: string, enum: [new, repeated]}
+        finding_ids: {type: array, items: {type: string}}
+        prior_finding_ids: {type: array, items: {type: string}}
+        files: {type: array, items: {type: string}}
+        titles: {type: array, items: {type: string}}
+        control_case: {type: string}
+        counterexample: {type: string}
+    CardReviewUncertainLink:
+      type: object
+      additionalProperties: false
+      required: [basis, scope, finding_id, summary]
+      properties:
+        basis: {type: string, enum: [criterion_mechanism_effect_mismatch, unverified_prior_finding_ref, heuristic_file_title_v1]}
+        scope: {type: string, enum: [cross_round, intra_round]}
+        finding_id: {type: string}
+        related_finding_id: {type: string}
+        related_review_id: {$ref: '#/components/schemas/UUID'}
+        criterion: {type: string}
+        mechanism: {type: string}
+        summary: {type: string}
+    CardReviewVersionChange:
+      type: object
+      additionalProperties: false
+      required: [source]
+      properties:
+        source: {type: string}
+        version: {type: integer, format: int64, minimum: 0}
+        revision: {type: string}
+        summary: {type: string}
+        evidence: {type: string}
+    CardReviewRepeatStrategyOption:
+      type: object
+      additionalProperties: false
+      required: [strategy, available, summary]
+      properties:
+        strategy: {type: string, enum: [rework_new_approach, narrow_to_manual_fallback]}
+        available: {type: boolean}
+        unavailable_reason: {type: string}
+        summary: {type: string}
     CardReviewRepeatFindingMatch:
       type: object
       additionalProperties: false
       required: [cause_key]
       properties:
         finding_id: {type: string}
+        finding_ids: {type: array, items: {type: string}}
         prior_finding_id: {type: string}
+        prior_finding_ids: {type: array, items: {type: string}}
         file: {type: string}
         title: {type: string}
         cause_key: {type: string}
+        proof_basis: {type: string, enum: [criterion_mechanism_effect, coordinator_evidence_link]}
+        criterion: {type: string}
+        mechanism: {type: string}
+        effect: {type: string}
+        control_case: {type: string}
+        counterexample: {type: string}
     CardReviewRepeatStop:
       type: object
       additionalProperties: false
@@ -7768,10 +7869,22 @@ components:
         result_version: {type: integer, format: int64, minimum: 1}
         prior_result_version: {type: integer, format: int64, minimum: 1}
         head_revision: {type: string}
+        prior_head_revision: {type: string}
         state: {type: string, enum: [active, cleared]}
         fingerprint_version: {type: string}
+        proof_basis: {type: string, enum: [criterion_mechanism_effect, coordinator_evidence_link]}
         cause_keys: {type: array, items: {type: string}}
         cause_summary: {type: string}
+        criterion: {type: string}
+        mechanism: {type: string}
+        effect: {type: string}
+        control_case: {type: string}
+        counterexample: {type: string}
+        what_changed: {type: array, items: {$ref: '#/components/schemas/CardReviewVersionChange'}}
+        remaining_rounds_at_stop: {type: integer, minimum: 0}
+        effective_max_rounds_at_stop: {type: integer, minimum: 0}
+        budget_remaining_at_stop: {type: boolean}
+        strategy_options: {type: array, items: {$ref: '#/components/schemas/CardReviewRepeatStrategyOption'}}
         matched_findings: {type: array, items: {$ref: '#/components/schemas/CardReviewRepeatFindingMatch'}}
         verified_controls: {type: array, items: {$ref: '#/components/schemas/ReviewContractCheckFact'}}
         next_step: {type: string}
@@ -7779,6 +7892,7 @@ components:
         created_at: {type: string, format: date-time}
         cleared_at: {type: string, format: date-time}
         cleared_by: {type: string}
+        clear_strategy: {type: string, enum: [rework_new_approach, narrow_to_manual_fallback]}
         clear_reason: {type: string}
     CardReviewRepeatClearResult:
       type: object

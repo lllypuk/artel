@@ -211,6 +211,15 @@ func setupMVPSlice1EnvWithRevmux(t *testing.T, customRevmuxBin string) *mvpSlice
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	// This fixture drives revmux and verifier workers across multiple
+	// runWorkersUntil start/stop cycles while coordinator/developer use noop-acp
+	// (sleep 60); keep interrupted stub setups in long backoff so repeated test
+	// cancellations never exhaust DefaultACPSetupMaxRetries and block coordinator.
+	s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{
+		MaxRetries: 100,
+		BaseDelay:  time.Hour,
+		MaxDelay:   time.Hour,
+	})
 
 	f := &fixture{t: t, s: s, a: app.New(s), path: dbPath}
 	mode := domain.ReviewModeRevmux
